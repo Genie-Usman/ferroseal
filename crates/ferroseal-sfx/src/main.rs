@@ -4,12 +4,13 @@ use colored::Colorize;
 use ferroseal_sfx::{parse_passphrase_and_forward_args, EphemeralSandbox, SfxPayload};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::{stdin, stdout, IsTerminal, Write};
+use zeroize::Zeroizing;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let is_interactive = stdin().is_terminal();
 
-    // 1. Discover and load embedded SFX payload
+    // 1. Discover embedded SFX payload (O(1) memory — header only)
     let payload = match SfxPayload::load_from_current_exe() {
         Ok(Some(p)) => p,
         Ok(None) => {
@@ -67,7 +68,7 @@ fn main() {
             while attempts < max_attempts {
                 attempts += 1;
                 let pass = match rpassword::prompt_password("  Enter passkey: ") {
-                    Ok(p) if !p.is_empty() => p,
+                    Ok(p) if !p.is_empty() => Zeroizing::new(p),
                     Ok(_) => {
                         eprintln!("  {} Passkey cannot be empty.\n", "✖".red().bold());
                         continue;
@@ -118,7 +119,7 @@ fn main() {
 
     let target_filename = payload.target_filename();
 
-    // 3. Stream-decrypt directly into ephemeral sandbox
+    // 3. Stream-decrypt directly from disk into ephemeral sandbox (O(1) RAM)
     let pb = ProgressBar::new(payload.payload_len);
     pb.set_style(
         ProgressStyle::default_bar()
@@ -128,10 +129,11 @@ fn main() {
     );
     pb.set_message("Decrypting payload...");
 
-    let sandbox = match EphemeralSandbox::decrypt_into_sandbox(
-        &payload.container_bytes,
+    let sandbox = match EphemeralSandbox::decrypt_from_payload_into_sandbox(
+        &payload,
         &dek,
         &target_filename,
+        None,
         |done, _| pb.set_position(done),
     ) {
         Ok(sb) => sb,
@@ -141,7 +143,6 @@ fn main() {
         }
     };
 
-    // Release encrypted container bytes from RAM immediately
     drop(payload);
 
     pb.finish_and_clear();
@@ -203,7 +204,7 @@ fn print_stub_info() {
             .bold()
     );
     println!(
-        "This binary is an SFX stub. Use `ferroseal pack` (or `ferroseal pack --gui` for the Slint GUI stub) to attach an encrypted application payload."
+        "This binary is an SFX stub. Use `ferroseal pack` (or `ferroseal pack --gui` for the native GUI stub) to attach an encrypted application payload."
     );
 }
 

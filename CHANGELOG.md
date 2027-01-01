@@ -4,6 +4,21 @@ All notable changes to FerroSeal are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Lightweight Native OS GUI SFX Launcher (`ferroseal-sfx-gui`):** Replaced Inno Setup (`ISCC.exe`) and external GUI runtimes with a pure-Rust native dark-mode Win32 dialog on Windows (DWM dark titlebar, embedded mascot icon, masked passkey toggle, live progress bar, ~1.5 MB stripped release stub) and native `osascript` / `zenity` / `kdialog` prompts on macOS and Linux — 100% `MIT OR Apache-2.0` with Rust `1.83` MSRV.
+- **Release SFX Stub Bundling:** `.github/workflows/release.yml` now compiles and bundles `ferroseal-sfx` and `ferroseal-sfx-gui` in CLI archives and Tauri Desktop `sfx-stubs/` resources so `pack --gui` and Desktop SFX work out of the box on all platforms.
+- **CLI `pack` Asymmetric Recipient Parity:** Added `--recipient` / `--recipient-file` (X25519 and Hybrid ML-KEM-768) to `ferroseal pack`.
+- **OSS Hygiene:** Added `crates/ferroseal-core/examples/basic_stream.rs`, `.github/dependabot.yml`, `.github/ISSUE_TEMPLATE/config.yml`, and leaner `[profile.dev]` / `default-members` workspace defaults.
+
+### Security & Fixes
+- **Atomic Key Rotation:** Routed all `rotate` operations across CLI, Desktop, and `ferroseal-ffi` through a sibling `NamedTempFile` + atomic `persist()`, preventing 0-byte truncation when `input_path == output_path` and auto-cleaning partial output on error.
+- **Constant-Memory `O(1)` SFX Streaming & Safe Shutdown:** `SfxPayload` now streams directly from the executable offset instead of loading the entire encrypted container into RAM; closing the native GUI mid-decryption cancels and joins the worker thread so `EphemeralSandbox` always shreds temporary files on disk.
+- **Authenticated SFX Filenames & Bounds Hardening:** Stored full target filenames inside authenticated `custom_metadata["sfx_filename"]`, preserved extensions on 40-byte trailer truncation, rejected `.` / `..` / Windows reserved device names, and enforced checked bounds on `find_sfx_trailer`'s fast path.
+- **Trailing-Byte & Verification Fixes:** `ParallelStreamVerifier` now rejects 1–3 unauthenticated trailing bytes after `CHUNK_FLAG_FINAL`; `MultiRecipientEnvelope::unwrap_from_header` skips duplicate legacy Argon2id runs on wrong passphrases; CLI `encrypt` deletes partial files on error; Desktop Save-As and Unix `chmod 0o755` fixed for GUI SFX mode; added `"publisher": "FerroSeal Contributors"` to `tauri.conf.json`.
+- **Experimental Crates & Tests:** Replaced `.lock().unwrap()` and hardened chunk EOF checks in `ferroseal-fuse`; switched `MockVaultTransit` to random 96-bit nonces and validated Vault `transit_key_name`; added comprehensive unit tests to `ferroseal-sfx`; cleaned stale commands from `desktop_acl_tests.rs`.
+
 ## [0.2.1] - Pre-Launch Security, Soundness & OSS Hardening
 
 ### Security

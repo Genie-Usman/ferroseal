@@ -226,10 +226,14 @@ impl ParallelStreamVerifier {
         let mut chunk_index: u64 = 0;
 
         loop {
-            match reader.read_exact(&mut len_bytes) {
-                Ok(()) => {}
-                Err(ref e) if e.kind() == ErrorKind::UnexpectedEof => {
-                    break;
+            // Read the first byte separately so 1..=3 trailing garbage bytes are never
+            // mistaken for a clean EOF after CHUNK_FLAG_FINAL.
+            match reader.read(&mut len_bytes[..1]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    reader
+                        .read_exact(&mut len_bytes[1..])
+                        .map_err(|_| CoreError::AuthFailure)?;
                 }
                 Err(e) => return Err(CoreError::Io(e)),
             }
@@ -510,6 +514,39 @@ mod tests {
         match err.unwrap_err() {
             CoreError::ChunkAuthFailure { .. } | CoreError::AuthFailure => {}
             other => panic!("Expected ChunkAuthFailure, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parallel_verify_rejects_trailing_garbage_bytes() {
+        let dek = SecretKey::generate();
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            4 * 1024,
+            dek.as_bytes().to_vec(),
+            [0x88; 16],
+            64 * 1024,
+            3,
+            4,
+        );
+
+        let plaintext = b"trailing byte authenticity check";
+        let mut encrypted = Vec::new();
+        SyncEncryptor::encrypt(
+            &mut Cursor::new(plaintext),
+            &mut encrypted,
+            &dek,
+            &mut header,
+        )
+        .unwrap();
+
+        for extra_len in 1..=5 {
+            let mut tampered = encrypted.clone();
+            tampered.extend(std::iter::repeat_n(0xFFu8, extra_len));
+            assert!(
+                ParallelStreamVerifier::verify(&mut Cursor::new(&tampered), &dek, None).is_err(),
+                "ParallelStreamVerifier must reject {extra_len} trailing unauthenticated byte(s)"
+            );
         }
     }
 }

@@ -1,28 +1,37 @@
 fn main() {
-    let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
-    slint_build::compile_with_config("ui/unlock.slint", config)
-        .expect("Failed to compile Slint SFX unlock UI");
-
     #[cfg(windows)]
     {
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        let win_ver = format!("{pkg_ver}.0");
+
         let mut res = winres::WindowsResource::new();
         res.set("ProductName", "FerroSeal Protected Launcher");
         res.set(
             "FileDescription",
-            "FerroSeal Self-Decrypting Executable Launcher (Slint GUI)",
+            "FerroSeal Native Self-Decrypting Executable Launcher",
         );
         res.set("CompanyName", "FerroSeal Contributors");
-        res.set(
-            "LegalCopyright",
-            "Copyright (c) 2026 FerroSeal Contributors",
-        );
-        res.set("ProductVersion", "0.2.1.0");
-        res.set("FileVersion", "0.2.1.0");
-        res.set_icon("assets/icon.ico");
-        res.set_manifest(
-            r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.2.1.0" processorArchitecture="*" name="FerroSeal.SFX.GUI" type="win32"/>
-  <description>FerroSeal Self-Decrypting Executable Launcher</description>
+        res.set("LegalCopyright", "Dual-licensed under MIT OR Apache-2.0");
+        res.set("ProductVersion", &win_ver);
+        res.set("FileVersion", &win_ver);
+        res.set_icon_with_id("assets/icon.ico", "1");
+        res.set_manifest(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="{win_ver}" processorArchitecture="*" name="FerroSeal.SFX.GUI" type="win32"/>
+  <description>FerroSeal Native Self-Decrypting Executable Launcher</description>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+          type="win32"
+          name="Microsoft.Windows.Common-Controls"
+          version="6.0.0.0"
+          processorArchitecture="*"
+          publicKeyToken="6595b64144ccf1df"
+          language="*"
+      />
+    </dependentAssembly>
+  </dependency>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -36,8 +45,8 @@ fn main() {
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>
   </application>
-</assembly>"#,
-        );
+</assembly>"#
+        ));
         if let Err(e) = res.compile() {
             eprintln!("Warning: Failed to compile Windows resource metadata: {e}");
         }

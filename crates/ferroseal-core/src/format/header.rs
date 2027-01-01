@@ -543,15 +543,94 @@ impl ContainerHeader {
     }
 }
 
+/// Check whether a candidate filename is safe for local extraction across Windows and Unix.
+fn is_safe_sfx_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == ' ')
+    {
+        return false;
+    }
+    // Reject Windows reserved device names (with or without extension)
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitize an untrusted SFX target filename (from trailer or metadata), falling back to `"payload.exe"`.
+#[must_use]
+pub fn sanitize_sfx_filename(raw: &str) -> String {
+    let trimmed = raw.trim_matches('\0').trim();
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return "payload.exe".to_string();
+    }
+    let base = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if is_safe_sfx_filename(base) {
+        base.to_string()
+    } else {
+        "payload.exe".to_string()
+    }
+}
+
 /// Obfuscate/encrypt the 40-byte SFX trailer filename field using a key derived from the container salt.
-/// This prevents plaintext leakage of original executable filenames in binary string scans.
+/// Preserves the file extension when truncating filenames longer than 40 bytes.
 #[must_use]
 pub fn mask_sfx_filename(filename: &str, salt: &[u8; 16]) -> [u8; 40] {
     use sha2::{Digest, Sha256};
     let mut out = [0u8; 40];
     let bytes = filename.as_bytes();
-    let copy_len = bytes.len().min(40);
-    out[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    if bytes.len() <= 40 {
+        out[..bytes.len()].copy_from_slice(bytes);
+    } else if let Some(dot_idx) = filename.rfind('.') {
+        let ext = &filename.as_bytes()[dot_idx..];
+        if ext.len() >= 2 && ext.len() <= 12 && dot_idx > 0 {
+            let stem_budget = 40 - ext.len();
+            let stem_bytes = &bytes[..dot_idx];
+            let copy_stem = stem_bytes.len().min(stem_budget);
+            out[..copy_stem].copy_from_slice(&stem_bytes[..copy_stem]);
+            out[copy_stem..copy_stem + ext.len()].copy_from_slice(ext);
+        } else {
+            out.copy_from_slice(&bytes[..40]);
+        }
+    } else {
+        out.copy_from_slice(&bytes[..40]);
+    }
 
     let mut key = [0u8; 40];
     let mut h = Sha256::new();
@@ -570,7 +649,8 @@ pub fn mask_sfx_filename(filename: &str, salt: &[u8; 16]) -> [u8; 40] {
 }
 
 /// De-obfuscate/decrypt the 40-byte SFX trailer filename field using the container salt.
-/// Gracefully falls back to plain ASCII for backward compatibility with legacy unmasked trailers.
+/// Gracefully falls back to plain ASCII for backward compatibility with legacy unmasked trailers,
+/// and rejects traversal names (`..`, `.`) and Windows reserved device names (`CON`, `NUL`, etc.).
 #[must_use]
 pub fn unmask_sfx_filename(masked: &[u8; 40], salt: &[u8; 16]) -> String {
     use sha2::{Digest, Sha256};
@@ -594,10 +674,7 @@ pub fn unmask_sfx_filename(masked: &[u8; 40], salt: &[u8; 16]) -> String {
         .trim()
         .to_string();
 
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == ' ')
-    {
+    if is_safe_sfx_filename(&s) {
         s
     } else {
         // Fallback: check if the trailer was encoded in raw ASCII plaintext
@@ -605,11 +682,7 @@ pub fn unmask_sfx_filename(masked: &[u8; 40], salt: &[u8; 16]) -> String {
             .trim_matches('\0')
             .trim()
             .to_string();
-        if !raw_s.is_empty()
-            && raw_s
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == ' ')
-        {
+        if is_safe_sfx_filename(&raw_s) {
             raw_s
         } else {
             "payload.exe".to_string()
@@ -617,10 +690,25 @@ pub fn unmask_sfx_filename(masked: &[u8; 40], salt: &[u8; 16]) -> String {
     }
 }
 
+fn validate_sfx_trailer_bounds(trailer: &[u8; 64], trailer_pos: u64, file_len: u64) -> bool {
+    let Ok(offset_bytes) = <[u8; 8]>::try_from(&trailer[0..8]) else {
+        return false;
+    };
+    let Ok(len_bytes) = <[u8; 8]>::try_from(&trailer[8..16]) else {
+        return false;
+    };
+    let payload_offset = u64::from_le_bytes(offset_bytes);
+    let payload_len = u64::from_le_bytes(len_bytes);
+    payload_len > 0
+        && payload_offset < file_len
+        && payload_offset.checked_add(payload_len) == Some(trailer_pos)
+}
+
 /// Robustly locate the 64-byte SFX trailer anywhere near the end of a binary stream.
 ///
 /// This scanning algorithm handles both exact-end trailers and scenarios where
-/// external tools or digital signatures have appended data after the overlay.
+/// external tools or digital signatures have appended data after the overlay,
+/// while strictly validating `payload_offset + payload_len == trailer_pos` on all paths.
 pub fn find_sfx_trailer<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<(u64, [u8; 64])> {
     if file_len < SFX_TRAILER_LEN {
         return None;
@@ -632,7 +720,9 @@ pub fn find_sfx_trailer<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option
             let mut trailer = [0u8; 64];
             if reader.read_exact(&mut trailer).is_ok() && &trailer[56..64] == SFX_MAGIC {
                 let offset = file_len - SFX_TRAILER_LEN;
-                return Some((offset, trailer));
+                if validate_sfx_trailer_bounds(&trailer, offset, file_len) {
+                    return Some((offset, trailer));
+                }
             }
         }
     }
@@ -648,20 +738,8 @@ pub fn find_sfx_trailer<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option
                     let trailer_start = i - 56;
                     let mut trailer = [0u8; 64];
                     trailer.copy_from_slice(&buffer[trailer_start..trailer_start + 64]);
-                    let Ok(offset_bytes) = <[u8; 8]>::try_from(&trailer[0..8]) else {
-                        break;
-                    };
-                    let Ok(len_bytes) = <[u8; 8]>::try_from(&trailer[8..16]) else {
-                        break;
-                    };
-                    let payload_offset = u64::from_le_bytes(offset_bytes);
-                    let payload_len = u64::from_le_bytes(len_bytes);
-                    let calculated_trailer_pos = payload_offset.saturating_add(payload_len);
                     let actual_trailer_pos = start_offset + trailer_start as u64;
-                    if calculated_trailer_pos == actual_trailer_pos
-                        && payload_offset < file_len
-                        && payload_len > 0
-                    {
+                    if validate_sfx_trailer_bounds(&trailer, actual_trailer_pos, file_len) {
                         return Some((actual_trailer_pos, trailer));
                     }
                 }
@@ -782,5 +860,36 @@ mod tests {
         let (pos2, t2) = found2.unwrap();
         assert_eq!(pos2, stub_len + payload_len);
         assert_eq!(&t2, &trailer);
+
+        // Case 3: Crafted fast-path trailer with u64::MAX bounds must be rejected
+        let mut bad_trailer = [0u8; 64];
+        bad_trailer[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        bad_trailer[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        bad_trailer[56..64].copy_from_slice(SFX_MAGIC);
+        let mut case3 = binary;
+        case3.extend_from_slice(&bad_trailer);
+        let len3 = case3.len() as u64;
+        assert!(find_sfx_trailer(&mut std::io::Cursor::new(case3), len3).is_none());
+    }
+
+    #[test]
+    fn test_sfx_filename_extension_preservation_and_sanitization() {
+        let salt = [0x42u8; 16];
+        let long_name = "my_enterprise_application_installer_x64_v2_final.exe";
+        let masked = mask_sfx_filename(long_name, &salt);
+        let unmasked = unmask_sfx_filename(&masked, &salt);
+        assert!(
+            std::path::Path::new(&unmasked)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+            "extension lost: {unmasked}"
+        );
+        assert!(unmasked.len() <= 40);
+
+        for bad in ["..", ".", "CON", "nul.exe", "COM1.txt", "../evil.exe"] {
+            let m = mask_sfx_filename(bad, &salt);
+            assert_eq!(unmask_sfx_filename(&m, &salt), "payload.exe");
+            assert_eq!(sanitize_sfx_filename(bad), "payload.exe");
+        }
     }
 }

@@ -115,8 +115,22 @@ pub fn execute_encryption_core(
 
     let out_path = req
         .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{}.epkg", req.input_path)));
+        .unwrap_or_else(|| {
+            if req.is_sfx {
+                let stem = in_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("payload");
+                let ext = if cfg!(windows) { "exe" } else { "bin" };
+                in_path.with_file_name(format!("{stem}_protected.{ext}"))
+            } else {
+                PathBuf::from(format!("{}.epkg", req.input_path))
+            }
+        });
 
     // 1. Resolve cipher suite
     let cipher_suite = match req.cipher.to_lowercase().as_str() {
@@ -209,12 +223,15 @@ pub fn execute_encryption_core(
     };
     header.set_compression(compression, req.compress_level);
 
-    // 4. Resolve Native SFX Stub if requested (Slint GUI stub when `sfx_gui` is true, CLI stub otherwise)
-    let stub_bytes_opt = if req.is_sfx
+    // 4. Resolve Native SFX Stub if requested (Native GUI stub when `sfx_gui` is true, CLI stub otherwise)
+    let is_sfx_output = req.is_sfx
         || out_path
             .extension()
-            .map_or(false, |ext| ext.eq_ignore_ascii_case("exe"))
-    {
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    let stub_bytes_opt = if is_sfx_output {
+        if let Some(orig_name) = in_path.file_name().and_then(|n| n.to_str()) {
+            header.set_custom_metadata("sfx_filename", orig_name);
+        }
         Some(resolve_sfx_stub_bytes(req.sfx_gui)?)
     } else {
         None
@@ -305,6 +322,12 @@ pub fn execute_encryption_core(
 
     drop(writer);
 
+    #[cfg(unix)]
+    if stub_bytes_opt.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755));
+    }
+
     let total_size = std::fs::metadata(&out_path)
         .map(|m| m.len())
         .unwrap_or(bytes_encrypted);
@@ -320,7 +343,10 @@ pub fn execute_encryption_core(
     })
 }
 
-/// Locate `ferroseal-sfx` (terminal) or `ferroseal-sfx-gui` (Slint GUI) stub binary.
+/// Locate `ferroseal-sfx` (terminal) or `ferroseal-sfx-gui` (native GUI) stub binary.
+///
+/// Always prefers bundled/installed release stubs (`sfx-stubs/` resource dir or `target/release/`)
+/// and only falls back to `target/debug/` during local development builds.
 fn resolve_sfx_stub_bytes(gui_mode: bool) -> Result<Vec<u8>, String> {
     let bin_base = if gui_mode {
         "ferroseal-sfx-gui"
@@ -336,14 +362,37 @@ fn resolve_sfx_stub_bytes(gui_mode: bool) -> Result<Vec<u8>, String> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(&stub_name));
-            candidates.push(dir.join(format!("../{stub_name}")));
+            let is_debug_dir = dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("debug"));
+            // 1. Bundled Tauri resource directories (Windows / macOS .app / Linux AppImage & .deb)
+            candidates.push(dir.join("sfx-stubs").join(&stub_name));
+            candidates.push(dir.join("resources").join("sfx-stubs").join(&stub_name));
+            candidates.push(dir.join("../Resources/sfx-stubs").join(&stub_name));
+            candidates.push(dir.join("../lib/FerroSeal/sfx-stubs").join(&stub_name));
+            if !is_debug_dir {
+                candidates.push(dir.join(&stub_name));
+                candidates.push(dir.join(format!("../{stub_name}")));
+            }
         }
     }
 
+    // 2. Prefer stripped release builds in workspace
     for prefix in ["", "../", "../../", "../../../"] {
         candidates.push(PathBuf::from(format!("{prefix}target/release/{stub_name}")));
-        candidates.push(PathBuf::from(format!("{prefix}target/debug/{stub_name}")));
+    }
+
+    // 3. Fallback to debug builds only during local development
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(&stub_name));
+            }
+        }
+        for prefix in ["", "../", "../../", "../../../"] {
+            candidates.push(PathBuf::from(format!("{prefix}target/debug/{stub_name}")));
+        }
     }
 
     for candidate in candidates {
@@ -363,7 +412,7 @@ fn resolve_sfx_stub_bytes(gui_mode: bool) -> Result<Vec<u8>, String> {
     }
 
     Err(format!(
-        "Could not locate '{stub_name}' launcher stub binary. Build it with `cargo build -p {bin_base}`."
+        "Could not locate '{stub_name}' launcher stub binary. Build it with `cargo build --release -p {bin_base}`."
     ))
 }
 
@@ -838,53 +887,38 @@ pub fn execute_rotation_core(req: RotateRequest) -> Result<RotateSummary, String
     )
     .map_err(|e| format!("Failed to derive new KEK: {e}"))?;
 
-    let explicit_out = req
+    let final_dest = req
         .output_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .unwrap_or_else(|| input_path.clone());
 
-    let (new_header, bytes_copied, final_dest) = if let Some(out_path) = explicit_out {
+    // Always route through a sibling NamedTempFile so input_path == final_dest
+    // never truncates the source container and failed rotations leave no partial output.
+    let dest_parent = final_dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp_file = tempfile::NamedTempFile::new_in(dest_parent)
+        .map_err(|e| format!("Failed to create temp file: {e}"))?;
+
+    let (new_header, bytes_copied) = {
         let in_file =
             File::open(&input_path).map_err(|e| format!("Failed to open container: {e}"))?;
         let mut reader = BufReader::new(in_file);
-        let out_file =
-            File::create(&out_path).map_err(|e| format!("Failed to create output file: {e}"))?;
-        let mut writer = BufWriter::new(out_file);
-        let (hdr, copied) =
-            ContainerRotator::rotate(&mut reader, &mut writer, &old_provider, &new_provider)
-                .map_err(|e| format!("Key rotation failed: {e}"))?;
+        let mut writer = BufWriter::new(temp_file.as_file_mut());
+        let res = ContainerRotator::rotate(&mut reader, &mut writer, &old_provider, &new_provider)
+            .map_err(|e| format!("Key rotation failed: {e}"))?;
         writer
             .flush()
             .map_err(|e| format!("Failed to flush rotated container: {e}"))?;
-        (hdr, copied, out_path)
-    } else {
-        let parent_dir = input_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temp_file = tempfile::NamedTempFile::new_in(parent_dir)
-            .map_err(|e| format!("Failed to create temp file: {e}"))?;
-
-        let (hdr, copied) = {
-            let in_file =
-                File::open(&input_path).map_err(|e| format!("Failed to open container: {e}"))?;
-            let mut reader = BufReader::new(in_file);
-            let mut writer = BufWriter::new(temp_file.as_file_mut());
-            let res =
-                ContainerRotator::rotate(&mut reader, &mut writer, &old_provider, &new_provider)
-                    .map_err(|e| format!("Key rotation failed: {e}"))?;
-            writer
-                .flush()
-                .map_err(|e| format!("Failed to flush rotated container: {e}"))?;
-            res
-        };
-        temp_file
-            .persist(&input_path)
-            .map_err(|e| format!("Failed to replace container atomically: {}", e.error))?;
-        (hdr, copied, input_path)
+        res
     };
+    temp_file
+        .persist(&final_dest)
+        .map_err(|e| format!("Failed to replace container atomically: {}", e.error))?;
 
     Ok(RotateSummary {
         input_path: req.input_path,
@@ -1092,10 +1126,7 @@ impl<R: Read> ProgressCancelReader<R> {
 impl<R: Read> Read for ProgressCancelReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.cancel_flag.load(Ordering::Relaxed) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "Operation cancelled by user",
-            ));
+            return Err(std::io::Error::other("Operation cancelled by user"));
         }
 
         let n = self.inner.read(buf)?;

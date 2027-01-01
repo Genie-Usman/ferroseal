@@ -5,6 +5,7 @@ target/
 
 # Release & packaging outputs (published via GitHub Releases, never committed)
 dist/
+apps/ferroseal-desktop/src-tauri/sfx-stubs/ferroseal-sfx*
 *.exe
 *.dll
 *.so

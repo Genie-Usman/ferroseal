@@ -43,8 +43,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p ferroseal-cli
+      - name: Build release CLI and native SFX stubs
+        run: cargo build --release --locked --target ${{ matrix.target }} -p ferroseal-cli -p ferroseal-sfx -p ferroseal-sfx-gui
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
@@ -52,6 +52,8 @@ jobs:
         run: |
           mkdir -p staging
           cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} staging/
+          cp target/${{ matrix.target }}/release/ferroseal-sfx staging/
+          cp target/${{ matrix.target }}/release/ferroseal-sfx-gui staging/
           cp README.md LICENSE-MIT LICENSE-APACHE staging/
           tar -czf ferroseal-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C staging .
 
@@ -61,6 +63,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path staging -Force | Out-Null
           Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin_name }} staging/
+          Copy-Item target/${{ matrix.target }}/release/ferroseal-sfx.exe staging/
+          Copy-Item target/${{ matrix.target }}/release/ferroseal-sfx-gui.exe staging/
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE staging/
           Compress-Archive -Path staging/* -DestinationPath "ferroseal-${{ github.ref_name }}-${{ matrix.target }}.zip"
 
@@ -103,6 +107,20 @@ jobs:
 
       - name: Install tauri-cli v2
         run: cargo binstall -y tauri-cli --version "^2"
+
+      - name: Build and stage stripped native SFX stubs for Desktop bundling
+        shell: bash
+        run: |
+          cargo build --release --locked -p ferroseal-sfx -p ferroseal-sfx-gui
+          mkdir -p apps/ferroseal-desktop/src-tauri/sfx-stubs
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/release/ferroseal-sfx.exe apps/ferroseal-desktop/src-tauri/sfx-stubs/
+            cp target/release/ferroseal-sfx-gui.exe apps/ferroseal-desktop/src-tauri/sfx-stubs/
+          else
+            cp target/release/ferroseal-sfx apps/ferroseal-desktop/src-tauri/sfx-stubs/
+            cp target/release/ferroseal-sfx-gui apps/ferroseal-desktop/src-tauri/sfx-stubs/
+          fi
+          ls -lh apps/ferroseal-desktop/src-tauri/sfx-stubs/
 
       - name: Build Desktop Installers (${{ matrix.bundles }})
         working-directory: apps/ferroseal-desktop/src-tauri

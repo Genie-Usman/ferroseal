@@ -105,9 +105,14 @@ ferroseal rotate backup.tar.epkg --output backup-rotated.tar.epkg
 # 6. Split a 32-byte recovery secret into 3-of-5 Shamir shares
 ferroseal quorum split --threshold 3 --shares 5 --out-dir ./shares
 
-# 7. Decrypt and authenticate (passphrase or --identity alice.key)
+# 7. Pack a standalone Self-Decrypting Executable with native dark-mode GUI unlock (~1.5 MB overhead)
+ferroseal pack app.exe --gui --output app_protected.exe
+
+# 8. Decrypt and authenticate (passphrase or --identity alice.key)
 ferroseal decrypt backup.tar.epkg --output backup.tar
 ```
+
+> Looking to embed FerroSeal as a Rust library? See [`crates/ferroseal-core/examples/basic_stream.rs`](crates/ferroseal-core/examples/basic_stream.rs).
 
 ---
 
@@ -118,6 +123,13 @@ Built with Tauri v2 with zero external network calls or telemetry — includes *
 | Encrypt (Argon2id + Hybrid ML-KEM-768 + Zstd) | Non-Decrypting Container Inspector |
 | :---: | :---: |
 | ![FerroSeal Desktop Encrypt](docs/assets/desktop-encrypt.png) | ![FerroSeal Desktop Inspect](docs/assets/desktop-inspect.png) |
+
+### Native Self-Decrypting Executables (`ferroseal pack --gui`)
+Package any application into a standalone `.exe` / binary with a **~1.26 MB** pure-Rust native dark-mode unlock dialog (`windows-sys` Win32 on Windows, native OS dialogs on macOS/Linux) — zero external installer compilers, `O(1)` streaming decryption into an isolated sandbox, and automatic zero-shredding on exit:
+
+<p align="center">
+  <img src="docs/assets/sfx-unlock-native.png" alt="FerroSeal Native Dark-Mode SFX Unlock Dialog" width="492" />
+</p>
 
 ---
 
@@ -132,7 +144,7 @@ Built with Tauri v2 with zero external network calls or telemetry — includes *
 | [`ferroseal-wasm`](crates/ferroseal-wasm) | **Beta** | `#![forbid(unsafe_code)]` | `wasm32-unknown-unknown` bindings powering the zero-backend browser playground (`web/`) |
 | [`ferroseal-ffi`](crates/ferroseal-ffi) | **Beta** | C-ABI boundary | C-compatible shared/static library (`cdylib` / `staticlib`) for C, C++, Python, and Go callers |
 | [`ferroseal-sfx`](crates/ferroseal-sfx) | **Beta** | Win32 launcher only | Terminal self-extracting encrypted application launcher stub & shared SFX runtime |
-| [`ferroseal-sfx-gui`](crates/ferroseal-sfx-gui) | **Beta** | None (pure Rust + Slint) | Native zero-console Slint GUI self-decrypting launcher stub (`ferroseal pack --gui`) |
+| [`ferroseal-sfx-gui`](crates/ferroseal-sfx-gui) | **Beta** | Win32 UI boundary only | Lightweight native OS GUI SFX launcher stub (~1.5 MB stripped; dark-mode Win32 dialog on Windows, native OS dialogs on macOS/Linux) |
 | [`apps/ferroseal-desktop`](apps/ferroseal-desktop) | **Beta** | None in Rust app | Offline Tauri v2 desktop application (Encrypt, Decrypt, Verify, Rotate, Inspect, Quorum, Keys) |
 | [`ferroseal-fuse`](crates/ferroseal-fuse) | **Experimental** | `#![forbid(unsafe_code)]` | Seekable random-access chunk reader and virtual filesystem abstraction |
 | [`ferroseal-kms-vault`](crates/ferroseal-kms-vault) | **Experimental** | `#![forbid(unsafe_code)]` | HashiCorp Vault Transit envelope provider + in-memory mock for failure injection |

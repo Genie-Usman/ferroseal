@@ -13,6 +13,18 @@ members = [
     "crates/ferroseal-wasm",
     "apps/ferroseal-desktop/src-tauri",
 ]
+default-members = [
+    "crates/ferroseal-core",
+    "crates/ferroseal-local-kms",
+    "crates/ferroseal-crypto-agility",
+    "crates/ferroseal-cli",
+    "crates/ferroseal-ffi",
+    "crates/ferroseal-sfx",
+    "crates/ferroseal-sfx-gui",
+    "crates/ferroseal-fuse",
+    "crates/ferroseal-kms-vault",
+    "crates/ferroseal-wasm",
+]
 
 [workspace.package]
 version = "0.2.1"
@@ -83,6 +95,12 @@ hex = "0.4"
 criterion = { version = "0.5", features = ["async_tokio"] }
 proptest = "1.6"
 tempfile = "3.17"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.test.package.argon2]
 opt-level = 2

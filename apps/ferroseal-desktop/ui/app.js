@@ -197,7 +197,7 @@
   });
 
   elements.btnEncSave.addEventListener("click", async () => {
-    const isSfx = elements.encMode.value === "sfx";
+    const isSfx = elements.encMode.value === "sfx" || elements.encMode.value === "sfx-gui";
     const defName = isSfx ? "protected.exe" : "archive.epkg";
     const path = await invoke("select_save_file", { title: "Save Encrypted Output", defaultName: defName });
     if (path) elements.encOutput.value = path;

@@ -70,6 +70,26 @@ impl VaultKmsProvider {
         self
     }
 
+    fn validate_transit_key_name(&self) -> Result<()> {
+        let name = self.transit_key_name.as_str();
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.contains('?')
+            || name.contains('#')
+            || name.contains('%')
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(CoreError::CryptoError(format!(
+                "Invalid Vault transit key name: '{name}'"
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolve a live Vault client token (direct token or AppRole login via `/v1/auth/approle/login`).
     fn resolve_client_token(
         &self,
@@ -121,6 +141,8 @@ impl KmsProvider for VaultKmsProvider {
     }
 
     fn wrap_key(&self, dek: &SecretKey) -> Result<Vec<u8>> {
+        self.validate_transit_key_name()?;
+
         if let Some(ref mock) = self.mock_backend {
             let ct_str = mock.encrypt(&self.transit_key_name, dek.as_bytes())?;
             return Ok(ct_str.into_bytes());
@@ -169,6 +191,7 @@ impl KmsProvider for VaultKmsProvider {
     }
 
     fn unwrap_key(&self, wrapped: &[u8]) -> Result<SecretKey> {
+        self.validate_transit_key_name()?;
         let ct_str = std::str::from_utf8(wrapped).map_err(|_| CoreError::AuthFailure)?;
 
         if let Some(ref mock) = self.mock_backend {
@@ -176,9 +199,9 @@ impl KmsProvider for VaultKmsProvider {
             if plaintext_bytes.len() != 32 {
                 return Err(CoreError::AuthFailure);
             }
-            let mut key_arr = [0u8; 32];
+            let mut key_arr = Zeroizing::new([0u8; 32]);
             key_arr.copy_from_slice(&plaintext_bytes);
-            return Ok(SecretKey::new(key_arr));
+            return Ok(SecretKey::new(*key_arr));
         }
 
         let client = reqwest::blocking::Client::builder()

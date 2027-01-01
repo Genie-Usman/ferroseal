@@ -318,24 +318,30 @@ impl MultiRecipientEnvelope {
 
         // 3. Try Passphrase across all Passphrase slots
         if let Some(pass) = passphrase {
+            let mut tried_legacy_pair = false;
             for slot in &header.recipients {
                 if slot.slot_type == SlotType::Passphrase {
+                    if slot.kdf_salt == header.kdf_salt && slot.wrapped_dek == header.wrapped_dek {
+                        tried_legacy_pair = true;
+                    }
                     if let Ok(dek) = Self::unwrap_passphrase(slot, pass) {
                         return Ok(dek);
                     }
                 }
             }
 
-            // Fallback for legacy single-slot container
-            if let Ok(legacy_provider) = crate::argon::PassphraseProvider::new(
-                pass,
-                header.kdf_salt,
-                header.kdf_memory_kib,
-                header.kdf_iterations,
-                header.kdf_parallelism,
-            ) {
-                if let Ok(dek) = legacy_provider.unwrap_key(&header.wrapped_dek) {
-                    return Ok(dek);
+            // Fallback for legacy single-slot container (skip if empty or already attempted above)
+            if !header.wrapped_dek.is_empty() && !tried_legacy_pair {
+                if let Ok(legacy_provider) = crate::argon::PassphraseProvider::new(
+                    pass,
+                    header.kdf_salt,
+                    header.kdf_memory_kib,
+                    header.kdf_iterations,
+                    header.kdf_parallelism,
+                ) {
+                    if let Ok(dek) = legacy_provider.unwrap_key(&header.wrapped_dek) {
+                        return Ok(dek);
+                    }
                 }
             }
         }

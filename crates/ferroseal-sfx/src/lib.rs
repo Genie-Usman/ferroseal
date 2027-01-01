@@ -1,37 +1,49 @@
 //! Shared runtime for FerroSeal Self-Decrypting Executable (SFX) launchers.
 //!
-//! Handles SFX trailer discovery, bounds-checked payload loading, multi-recipient
-//! DEK unwrapping (Passphrase, X25519, Hybrid ML-KEM-768), streaming authenticated
-//! decryption into an isolated temporary sandbox, process execution with Windows
-//! Job Object binding, and zero-footprint file shredding on exit.
+//! Handles SFX trailer discovery, `O(1)` constant-memory payload streaming,
+//! multi-recipient DEK unwrapping (Passphrase, X25519, Hybrid ML-KEM-768),
+//! streaming authenticated decryption into an isolated temporary sandbox,
+//! process execution with Windows Job Object binding, and zero-footprint file
+//! shredding on exit.
 
-use ferroseal_core::format::{find_sfx_trailer, unmask_sfx_filename, ContainerHeader};
+use ferroseal_core::format::{
+    find_sfx_trailer, sanitize_sfx_filename, unmask_sfx_filename, ContainerHeader,
+};
 use ferroseal_core::memory::SecretKey;
 use ferroseal_core::stream::SyncDecryptor;
 use ferroseal_crypto_agility::{parse_hybrid_secret_key, unwrap_from_header_with_hybrid};
 use ferroseal_local_kms::{parse_secret_key, MultiRecipientEnvelope};
 use std::fs::File;
-use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 
-/// Loaded and bounds-validated SFX payload embedded inside the current executable.
+/// Authenticated header metadata key storing the full original SFX target filename.
+pub const SFX_METADATA_FILENAME_KEY: &str = "sfx_filename";
+
+/// Discovered and bounds-validated SFX payload embedded inside an executable.
+///
+/// Holds only the parsed header and byte offsets (never loads the entire encrypted
+/// payload into RAM), preserving `O(1)` streaming memory usage even for multi-GB payloads.
 pub struct SfxPayload {
+    /// Path to the executable containing the embedded `.epkg` container.
+    pub exe_path: PathBuf,
     /// Total executable size in bytes.
     pub file_len: u64,
+    /// Byte offset where the embedded `.epkg` container starts.
+    pub payload_offset: u64,
     /// Encrypted container payload size in bytes.
     pub payload_len: u64,
     /// Masked 40-byte original filename from the 64-byte SFX trailer.
     pub masked_filename: [u8; 40],
     /// Parsed (unverified) container header for metadata display & key unwrapping.
     pub header: ContainerHeader,
-    /// Raw encrypted `.epkg` container bytes held in zeroizing memory.
-    pub container_bytes: Zeroizing<Vec<u8>>,
 }
 
 impl SfxPayload {
-    /// Discover and load an embedded `.epkg` payload from the currently executing binary.
+    /// Discover an embedded `.epkg` payload from the currently executing binary.
     ///
     /// Returns `Ok(None)` when running as an unpacked launcher stub.
     ///
@@ -43,7 +55,7 @@ impl SfxPayload {
         Self::load_from_path(&current_exe)
     }
 
-    /// Discover and load an embedded `.epkg` payload from a specific binary path.
+    /// Discover an embedded `.epkg` payload from a specific binary path in `O(1)` memory.
     ///
     /// # Errors
     /// Returns an error string if the file cannot be read or trailer bounds/header are invalid.
@@ -70,9 +82,9 @@ impl SfxPayload {
         let payload_len = u64::from_le_bytes(payload_len_bytes);
         let masked_filename: [u8; 40] = trailer[16..56].try_into().unwrap_or([0u8; 40]);
 
-        // Validate trailer bounds against actual executable size to prevent OOM DoS
+        // Validate trailer bounds against actual executable size
         match payload_offset.checked_add(payload_len) {
-            Some(end) if end <= file_len => {}
+            Some(end) if payload_len > 0 && end <= file_len => {}
             _ => {
                 return Err(
                     "Corrupted SFX trailer: payload bounds exceed executable size.".to_string(),
@@ -80,37 +92,35 @@ impl SfxPayload {
             }
         }
 
-        let payload_len_usize = usize::try_from(payload_len)
-            .map_err(|_| "SFX payload exceeds addressable memory.".to_string())?;
-
         file.seek(SeekFrom::Start(payload_offset))
             .map_err(|e| format!("Failed to seek to payload: {e}"))?;
 
-        let mut container_bytes = Zeroizing::new(vec![0u8; payload_len_usize]);
-        file.read_exact(&mut container_bytes)
-            .map_err(|e| format!("Failed to read payload: {e}"))?;
-
-        let header = ContainerHeader::read_from(&mut Cursor::new(&*container_bytes), None)
+        let mut header_reader = BufReader::new(file.take(payload_len));
+        let header = ContainerHeader::read_from(&mut header_reader, None)
             .map_err(|e| format!("Corrupted container header: {e}"))?;
 
         Ok(Some(Self {
+            exe_path: exe_path.to_path_buf(),
             file_len,
+            payload_offset,
             payload_len,
             masked_filename,
             header,
-            container_bytes,
         }))
     }
 
-    /// Unmask the original protected filename using the container KDF salt.
+    /// Resolve the original protected filename, preferring authenticated header metadata
+    /// (`sfx_filename`, covered by the Header-MAC) and falling back to the masked trailer.
     #[must_use]
     pub fn target_filename(&self) -> String {
-        let name = unmask_sfx_filename(&self.masked_filename, &self.header.kdf_salt);
-        if name.trim().is_empty() {
-            "payload.bin".to_string()
-        } else {
-            name
+        if let Some(auth_name) = self.header.get_custom_metadata(SFX_METADATA_FILENAME_KEY) {
+            let safe = sanitize_sfx_filename(auth_name);
+            if !safe.is_empty() {
+                return safe;
+            }
         }
+        let name = unmask_sfx_filename(&self.masked_filename, &self.header.kdf_salt);
+        sanitize_sfx_filename(&name)
     }
 
     /// Attempt to unwrap the container DEK using a passkey or private identity key
@@ -139,15 +149,21 @@ impl SfxPayload {
     }
 }
 
-struct ProgressReader<R, F> {
+struct ProgressReader<'a, R, F> {
     inner: R,
     read_bytes: u64,
     total_bytes: u64,
+    cancel_flag: Option<&'a AtomicBool>,
     on_progress: F,
 }
 
-impl<R: Read, F: FnMut(u64, u64)> Read for ProgressReader<R, F> {
+impl<R: Read, F: FnMut(u64, u64)> Read for ProgressReader<'_, R, F> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(flag) = self.cancel_flag {
+            if flag.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("Operation cancelled by user"));
+            }
+        }
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.read_bytes = self.read_bytes.saturating_add(n as u64);
@@ -167,18 +183,52 @@ pub struct EphemeralSandbox {
 }
 
 impl EphemeralSandbox {
-    /// Stream-decrypt an authenticated `.epkg` container directly into a fresh
-    /// temporary sandbox file with progress updates.
+    /// Stream-decrypt an embedded `.epkg` container directly from disk into a fresh
+    /// temporary sandbox file in `O(1)` constant memory with optional cancellation and progress updates.
     ///
     /// # Errors
-    /// Returns an error message on authentication failure, tampering, or I/O error.
-    pub fn decrypt_into_sandbox<F>(
-        container_bytes: &[u8],
+    /// Returns an error message on authentication failure, tampering, cancellation, or I/O error.
+    pub fn decrypt_from_payload_into_sandbox<F>(
+        payload: &SfxPayload,
         dek: &SecretKey,
         target_filename: &str,
+        cancel_flag: Option<&AtomicBool>,
         on_progress: F,
     ) -> Result<Self, String>
     where
+        F: FnMut(u64, u64),
+    {
+        let mut in_file = File::open(&payload.exe_path)
+            .map_err(|e| format!("Failed to reopen executable payload: {e}"))?;
+        in_file
+            .seek(SeekFrom::Start(payload.payload_offset))
+            .map_err(|e| format!("Failed to seek to embedded payload: {e}"))?;
+        let bounded_reader = BufReader::new(in_file.take(payload.payload_len));
+
+        Self::decrypt_reader_into_sandbox(
+            bounded_reader,
+            payload.payload_len,
+            dek,
+            target_filename,
+            cancel_flag,
+            on_progress,
+        )
+    }
+
+    /// Stream-decrypt from any `Read` source into an isolated temporary sandbox file.
+    ///
+    /// # Errors
+    /// Returns an error message on authentication failure, tampering, cancellation, or I/O error.
+    pub fn decrypt_reader_into_sandbox<R, F>(
+        reader: R,
+        total_bytes: u64,
+        dek: &SecretKey,
+        target_filename: &str,
+        cancel_flag: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> Result<Self, String>
+    where
+        R: Read,
         F: FnMut(u64, u64),
     {
         let temp_dir = tempfile::Builder::new()
@@ -186,22 +236,18 @@ impl EphemeralSandbox {
             .tempdir()
             .map_err(|e| format!("Failed to create sandbox directory: {e}"))?;
 
-        // Sanitize filename to prevent directory traversal from untrusted trailers
-        let safe_name = Path::new(target_filename)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty())
-            .unwrap_or("payload.bin");
-        let target_path = temp_dir.path().join(safe_name);
+        let safe_name = sanitize_sfx_filename(target_filename);
+        let target_path = temp_dir.path().join(&safe_name);
 
         let out_file = File::create(&target_path)
             .map_err(|e| format!("Failed to create sandbox payload file: {e}"))?;
         let mut writer = BufWriter::new(out_file);
 
         let mut progress_reader = ProgressReader {
-            inner: Cursor::new(container_bytes),
+            inner: reader,
             read_bytes: 0,
-            total_bytes: container_bytes.len() as u64,
+            total_bytes,
+            cancel_flag,
             on_progress,
         };
 
@@ -210,6 +256,9 @@ impl EphemeralSandbox {
 
         if let Err(e) = dec_res {
             secure_shred_file(&target_path);
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return Err("Decryption cancelled by user.".to_string());
+            }
             return Err(format!("Decryption failed (integrity tag mismatch): {e}"));
         }
 
@@ -223,6 +272,12 @@ impl EphemeralSandbox {
             _temp_dir: temp_dir,
             target_path,
         })
+    }
+
+    /// Return the path to the decrypted payload inside the ephemeral sandbox.
+    #[must_use]
+    pub fn target_path(&self) -> &Path {
+        &self.target_path
     }
 
     /// Execute the decrypted target executable, wait until it closes, and return its exit code.
@@ -253,17 +308,19 @@ impl Drop for EphemeralSandbox {
 
 /// Parse optional `--passphrase` / `-p` flag from launcher arguments and return remaining forwarded args.
 #[must_use]
-pub fn parse_passphrase_and_forward_args(args: &[String]) -> (Option<String>, Vec<String>) {
+pub fn parse_passphrase_and_forward_args(
+    args: &[String],
+) -> (Option<Zeroizing<String>>, Vec<String>) {
     let mut pass = None;
     let mut forwarded = Vec::new();
     let mut i = 0;
 
     while i < args.len() {
         if (args[i] == "--passphrase" || args[i] == "-p") && i + 1 < args.len() {
-            pass = Some(args[i + 1].clone());
+            pass = Some(Zeroizing::new(args[i + 1].clone()));
             i += 2;
         } else if let Some(val) = args[i].strip_prefix("--passphrase=") {
-            pass = Some(val.to_string());
+            pass = Some(Zeroizing::new(val.to_string()));
             i += 1;
         } else {
             forwarded.push(args[i].clone());
@@ -516,4 +573,176 @@ fn quote_windows_arg(arg: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferroseal_core::crypto::CipherSuite;
+    use ferroseal_core::format::{mask_sfx_filename, DEFAULT_CHUNK_SIZE, SFX_MAGIC};
+    use ferroseal_core::stream::SyncEncryptor;
+    use ferroseal_crypto_agility::{format_hybrid_secret_key, wrap_dek_for_hybrid_slot, HybridKem};
+    use ferroseal_local_kms::{format_secret_key, KmsProvider, PassphraseProvider};
+    use std::io::Cursor;
+
+    fn build_mock_sfx_file(
+        path: &Path,
+        plaintext: &[u8],
+        original_filename: &str,
+        passphrase: Option<&str>,
+        x25519_pk: Option<&[u8; 32]>,
+        hybrid_pk: Option<&ferroseal_crypto_agility::HybridPublicKey>,
+    ) {
+        let dek = SecretKey::generate();
+        let mut recipients = Vec::new();
+        let mut legacy_salt = [0x11u8; 16];
+        let mut legacy_wrapped = Vec::new();
+
+        if let Some(pass) = passphrase {
+            let kms = PassphraseProvider::new_with_fresh_salt(pass, 1024, 1, 1).unwrap();
+            legacy_salt = kms.salt;
+            legacy_wrapped = kms.wrap_key(&dek).unwrap();
+            let slot = MultiRecipientEnvelope::wrap_for_passphrase(&dek, pass, 1024, 1, 1).unwrap();
+            recipients.push(slot);
+        }
+        if let Some(pk) = x25519_pk {
+            recipients.push(MultiRecipientEnvelope::wrap_for_x25519(&dek, pk).unwrap());
+        }
+        if let Some(hpk) = hybrid_pk {
+            recipients.push(wrap_dek_for_hybrid_slot(&dek, hpk).unwrap());
+        }
+
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            DEFAULT_CHUNK_SIZE,
+            legacy_wrapped,
+            legacy_salt,
+            1024,
+            1,
+            1,
+        );
+        header.recipients = recipients;
+        header.set_custom_metadata(SFX_METADATA_FILENAME_KEY, original_filename);
+
+        let stub = b"MOCK_NATIVE_STUB_BINARY_BYTES";
+        let mut out = File::create(path).unwrap();
+        out.write_all(stub).unwrap();
+
+        let mut enc_buf = Vec::new();
+        SyncEncryptor::encrypt(&mut Cursor::new(plaintext), &mut enc_buf, &dek, &mut header)
+            .unwrap();
+        out.write_all(&enc_buf).unwrap();
+
+        let mut trailer = [0u8; 64];
+        trailer[0..8].copy_from_slice(&(stub.len() as u64).to_le_bytes());
+        trailer[8..16].copy_from_slice(&(enc_buf.len() as u64).to_le_bytes());
+        trailer[16..56].copy_from_slice(&mask_sfx_filename(original_filename, &header.kdf_salt));
+        trailer[56..64].copy_from_slice(SFX_MAGIC);
+        out.write_all(&trailer).unwrap();
+    }
+
+    #[test]
+    fn test_sfx_payload_load_unlock_stream_decrypt_and_shred() {
+        let dir = tempfile::tempdir().unwrap();
+        let sfx_path = dir.path().join("packed.exe");
+        let plaintext = b"Secret application payload bytes 1234567890!";
+        let long_name = "very_long_application_installer_filename_over_forty_chars_v2.exe";
+
+        let (x_sk, x_pk) = MultiRecipientEnvelope::generate_x25519_keypair();
+        let (h_pk, h_sk) = HybridKem::generate_keypair();
+
+        build_mock_sfx_file(
+            &sfx_path,
+            plaintext,
+            long_name,
+            Some("correct-horse-battery"),
+            Some(&x_pk),
+            Some(&h_pk),
+        );
+
+        let payload = SfxPayload::load_from_path(&sfx_path).unwrap().unwrap();
+        assert_eq!(payload.target_filename(), long_name);
+
+        // Unlock via passphrase, X25519, and Hybrid ML-KEM-768
+        let dek_pass = payload.unlock_dek("correct-horse-battery").unwrap();
+        let dek_x25519 = payload.unlock_dek(&format_secret_key(&x_sk)).unwrap();
+        let dek_hybrid = payload
+            .unlock_dek(&format_hybrid_secret_key(&h_sk))
+            .unwrap();
+        assert_eq!(dek_pass, dek_x25519);
+        assert_eq!(dek_pass, dek_hybrid);
+        assert!(payload.unlock_dek("wrong-pass").is_err());
+
+        // Stream decrypt in O(1) memory and verify shredding on drop
+        let mut progress_calls = 0usize;
+        let sandbox = EphemeralSandbox::decrypt_from_payload_into_sandbox(
+            &payload,
+            &dek_pass,
+            &payload.target_filename(),
+            None,
+            |_, _| progress_calls += 1,
+        )
+        .unwrap();
+        assert!(progress_calls > 0);
+        let extracted_path = sandbox.target_path().to_path_buf();
+        assert_eq!(std::fs::read(&extracted_path).unwrap(), plaintext);
+        drop(sandbox);
+        assert!(
+            !extracted_path.exists(),
+            "Sandbox file must be shredded on drop"
+        );
+    }
+
+    #[test]
+    fn test_sfx_cancellation_cleans_up_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let sfx_path = dir.path().join("cancel.exe");
+        let plaintext = vec![0xABu8; 256 * 1024];
+        build_mock_sfx_file(
+            &sfx_path,
+            &plaintext,
+            "app.exe",
+            Some("pass123"),
+            None,
+            None,
+        );
+
+        let payload = SfxPayload::load_from_path(&sfx_path).unwrap().unwrap();
+        let dek = payload.unlock_dek("pass123").unwrap();
+        let cancel = AtomicBool::new(true);
+
+        let res = EphemeralSandbox::decrypt_from_payload_into_sandbox(
+            &payload,
+            &dek,
+            "app.exe",
+            Some(&cancel),
+            |_, _| {},
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_sfx_rejects_crafted_trailer_and_parses_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let crafted = dir.path().join("crafted.exe");
+        let mut bytes = vec![0u8; 128];
+        let mut bad_trailer = [0u8; 64];
+        bad_trailer[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        bad_trailer[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        bad_trailer[56..64].copy_from_slice(SFX_MAGIC);
+        bytes.extend_from_slice(&bad_trailer);
+        std::fs::write(&crafted, bytes).unwrap();
+
+        assert!(SfxPayload::load_from_path(&crafted).unwrap().is_none());
+
+        let args = vec![
+            "--passphrase".to_string(),
+            "secret".to_string(),
+            "--flag".to_string(),
+            "val".to_string(),
+        ];
+        let (pass, fwd) = parse_passphrase_and_forward_args(&args);
+        assert_eq!(pass.as_deref().map(String::as_str), Some("secret"));
+        assert_eq!(fwd, vec!["--flag", "val"]);
+    }
 }

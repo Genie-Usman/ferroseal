@@ -522,32 +522,52 @@ pub unsafe extern "C" fn epkg_rotate_file(
         }
     };
 
-    let in_file = match File::open(in_str) {
+    let out_path = std::path::Path::new(out_str);
+    let dest_parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut temp_file = match tempfile::NamedTempFile::new_in(dest_parent) {
         Ok(f) => f,
         Err(e) => {
-            set_last_error(format!("Failed to open container file: {e}"));
-            return EpkgErrorCode::ErrIo;
-        }
-    };
-    let out_file = match File::create(out_str) {
-        Ok(f) => f,
-        Err(e) => {
-            set_last_error(format!("Failed to create rotated container file: {e}"));
+            set_last_error(format!("Failed to create temporary rotated file: {e}"));
             return EpkgErrorCode::ErrIo;
         }
     };
 
-    let mut reader = BufReader::new(in_file);
-    let mut writer = BufWriter::new(out_file);
-    let old_kms = &*(*old_provider).inner;
-    let new_kms = &*(*new_provider).inner;
+    let rot_res = {
+        let in_file = match File::open(in_str) {
+            Ok(f) => f,
+            Err(e) => {
+                set_last_error(format!("Failed to open container file: {e}"));
+                return EpkgErrorCode::ErrIo;
+            }
+        };
+        let mut reader = BufReader::new(in_file);
+        let mut writer = BufWriter::new(temp_file.as_file_mut());
+        let old_kms = &*(*old_provider).inner;
+        let new_kms = &*(*new_provider).inner;
+        let res = ContainerRotator::rotate(&mut reader, &mut writer, old_kms, new_kms);
+        if res.is_ok() {
+            if let Err(e) = std::io::Write::flush(&mut writer) {
+                set_last_error(format!("Failed to flush rotated container: {e}"));
+                return EpkgErrorCode::ErrIo;
+            }
+        }
+        res
+    };
 
-    let rot_res = ContainerRotator::rotate(&mut reader, &mut writer, old_kms, new_kms);
-    drop(writer);
     if let Err(e) = rot_res {
-        let _ = std::fs::remove_file(out_str);
         set_last_error(format!("Key rotation failed: {e}"));
         return EpkgErrorCode::ErrAuthFailure;
+    }
+
+    if let Err(e) = temp_file.persist(out_path) {
+        set_last_error(format!(
+            "Failed to replace rotated container atomically: {}",
+            e.error
+        ));
+        return EpkgErrorCode::ErrIo;
     }
 
     EpkgErrorCode::Ok

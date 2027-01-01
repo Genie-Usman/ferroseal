@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
 /// Execute the key rotation subcommand.
 pub fn execute(args: RotateArgs, json_mode: bool, quiet_mode: bool) -> Result<()> {
@@ -36,45 +37,30 @@ pub fn execute(args: RotateArgs, json_mode: bool, quiet_mode: bool) -> Result<()
     let new_provider =
         resolve_new_provider(args.new_passphrase.as_deref(), args.new_key_file.as_deref())?;
 
-    // 4. Perform Header-Only Key Rotation
-    let (new_header, bytes_copied, final_dest) = if let Some(out_path) = explicit_output {
+    // 4. Perform Header-Only Key Rotation via atomic sibling NamedTempFile
+    // (safe even when output_path resolves to input_path, and auto-cleans on error)
+    let final_dest = explicit_output.unwrap_or_else(|| input_path.clone());
+    let dest_parent = final_dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp_file = NamedTempFile::new_in(dest_parent)
+        .with_context(|| format!("Failed to create temporary file in {:?}", dest_parent))?;
+
+    let (new_header, bytes_copied) = {
         let in_file = File::open(input_path)?;
         let mut reader = BufReader::new(in_file);
-        let out_file = File::create(&out_path)
-            .with_context(|| format!("Failed to create output file: {:?}", out_path))?;
-        let mut writer = BufWriter::new(out_file);
-
-        let (hdr, copied) =
+        let mut writer = BufWriter::new(temp_file.as_file_mut());
+        let res =
             ContainerRotator::rotate(&mut reader, &mut writer, &*old_provider, &*new_provider)
                 .context("Key rotation failed (invalid current credentials or corrupted header)")?;
         writer.flush()?;
-        (hdr, copied, out_path)
-    } else {
-        let parent_dir = input_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temp_file = NamedTempFile::new_in(parent_dir)
-            .with_context(|| format!("Failed to create temporary file in {:?}", parent_dir))?;
-
-        let (hdr, copied) = {
-            let in_file = File::open(input_path)?;
-            let mut reader = BufReader::new(in_file);
-            let mut writer = BufWriter::new(temp_file.as_file_mut());
-            let res =
-                ContainerRotator::rotate(&mut reader, &mut writer, &*old_provider, &*new_provider)
-                    .context(
-                        "Key rotation failed (invalid current credentials or corrupted header)",
-                    )?;
-            writer.flush()?;
-            res
-        };
-        // Reader and writer handles are closed before atomic replace (required on Windows)
-        temp_file
-            .persist(input_path)
-            .map_err(|e| anyhow::anyhow!("Failed to replace container atomically: {}", e.error))?;
-        (hdr, copied, input_path.clone())
+        res
     };
+    // Reader and writer handles are closed before atomic replace (required on Windows)
+    temp_file
+        .persist(&final_dest)
+        .map_err(|e| anyhow::anyhow!("Failed to finalize rotated container: {}", e.error))?;
 
     if json_mode {
         let json_result = serde_json::json!({
@@ -104,17 +90,19 @@ fn resolve_provider(
     header: &ContainerHeader,
     prompt: &str,
 ) -> Result<Box<dyn KmsProvider>> {
-    let pass = if let Some(kf_path) = keyfile_opt {
-        let bytes = std::fs::read(kf_path)
-            .with_context(|| format!("Failed to read key file: {:?}", kf_path))?;
-        hex::encode(bytes)
+    let pass = Zeroizing::new(if let Some(kf_path) = keyfile_opt {
+        let bytes = Zeroizing::new(
+            std::fs::read(kf_path)
+                .with_context(|| format!("Failed to read key file: {:?}", kf_path))?,
+        );
+        hex::encode(&*bytes)
     } else if let Some(p) = passphrase_opt {
         p.to_string()
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         rpassword::prompt_password(prompt)?
     } else {
         bail!("Old credential required. Specify --old-passphrase or --old-key-file.");
-    };
+    });
 
     let provider = PassphraseProvider::new(
         &pass,
@@ -130,22 +118,28 @@ fn resolve_new_provider(
     passphrase_opt: Option<&str>,
     keyfile_opt: Option<&Path>,
 ) -> Result<Box<dyn KmsProvider>> {
-    let pass = if let Some(kf_path) = keyfile_opt {
-        let bytes = std::fs::read(kf_path)
-            .with_context(|| format!("Failed to read key file: {:?}", kf_path))?;
-        hex::encode(bytes)
+    let pass = Zeroizing::new(if let Some(kf_path) = keyfile_opt {
+        let bytes = Zeroizing::new(
+            std::fs::read(kf_path)
+                .with_context(|| format!("Failed to read key file: {:?}", kf_path))?,
+        );
+        hex::encode(&*bytes)
     } else if let Some(p) = passphrase_opt {
         p.to_string()
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        let p1 = rpassword::prompt_password("Enter NEW container passphrase: ")?;
-        let p2 = rpassword::prompt_password("Confirm NEW container passphrase: ")?;
-        if p1 != p2 {
+        let p1 = Zeroizing::new(rpassword::prompt_password(
+            "Enter NEW container passphrase: ",
+        )?);
+        let p2 = Zeroizing::new(rpassword::prompt_password(
+            "Confirm NEW container passphrase: ",
+        )?);
+        if *p1 != *p2 {
             bail!("New passphrase confirmation does not match");
         }
-        p1
+        p1.to_string()
     } else {
         bail!("New credential required. Specify --new-passphrase or --new-key-file.");
-    };
+    });
 
     let provider = PassphraseProvider::new_with_fresh_salt(
         &pass,

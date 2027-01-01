@@ -204,7 +204,7 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             let writer = BufWriter::with_capacity(args.chunk_size as usize + 16, out_file);
             let mut progress_writer = pb.wrap_write(writer);
 
-            let n = if args.threads == Some(1) {
+            let enc_res = if args.threads == Some(1) {
                 SyncEncryptor::encrypt(&mut reader, &mut progress_writer, &dek, &mut header)
             } else {
                 ParallelStreamEncryptor::encrypt(
@@ -214,10 +214,17 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                     &mut header,
                     parallel_cfg,
                 )
-            }
-            .context("Encryption failed")?;
-
+            };
+            drop(progress_writer);
             pb.finish_and_clear();
+            let n = match enc_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(out_path);
+                    return Err(e).context("Encryption failed");
+                }
+            };
+
             (
                 n,
                 in_path.display().to_string(),
@@ -237,7 +244,7 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             let writer = BufWriter::with_capacity(args.chunk_size as usize + 16, out_file);
             let mut progress_writer = pb.wrap_write(writer);
 
-            let n = if args.threads == Some(1) {
+            let enc_res = if args.threads == Some(1) {
                 SyncEncryptor::encrypt(&mut reader, &mut progress_writer, &dek, &mut header)
             } else {
                 ParallelStreamEncryptor::encrypt(
@@ -247,10 +254,17 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                     &mut header,
                     parallel_cfg,
                 )
-            }
-            .context("Encryption failed")?;
-
+            };
+            drop(progress_writer);
             pb.finish_and_clear();
+            let n = match enc_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&default_out);
+                    return Err(e).context("Encryption failed");
+                }
+            };
+
             (
                 n,
                 in_path.display().to_string(),
@@ -263,8 +277,15 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             let mut reader = stdin().lock();
             let mut writer = BufWriter::with_capacity(args.chunk_size as usize + 16, out_file);
 
-            let n = SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header)
-                .context("Encryption failed from stdin")?;
+            let enc_res = SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header);
+            drop(writer);
+            let n = match enc_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(out_path);
+                    return Err(e).context("Encryption failed from stdin");
+                }
+            };
 
             (n, "<stdin>".into(), out_path.display().to_string())
         }

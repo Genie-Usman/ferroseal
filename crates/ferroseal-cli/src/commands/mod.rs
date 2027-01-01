@@ -19,6 +19,7 @@ use ferroseal_crypto_agility::{
     wrap_dek_for_hybrid_slot, HybridPublicKey, HybridSecretKey,
 };
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 /// Parsed public recipient key (classical X25519 or Hybrid X25519 + ML-KEM-768).
 #[derive(Debug, Clone)]
@@ -31,8 +32,8 @@ pub enum ParsedRecipient {
 
 /// Parsed private identity key (classical X25519 or Hybrid X25519 + ML-KEM-768).
 pub enum ParsedIdentity {
-    /// Classical X25519 32-byte secret key.
-    X25519([u8; 32]),
+    /// Classical X25519 32-byte secret key (zeroized on drop).
+    X25519(Zeroizing<[u8; 32]>),
     /// Hybrid Post-Quantum X25519 + ML-KEM-768 secret key.
     HybridPqc(HybridSecretKey),
 }
@@ -97,8 +98,10 @@ pub fn wrap_recipient_slot(dek: &SecretKey, recipient: &ParsedRecipient) -> Resu
 
 /// Parse an identity file containing either a Hybrid PQ (`epkg-pq-sec:`) or X25519 (`epkg-sec:`) secret key.
 pub fn parse_identity_file(path: &Path) -> Result<ParsedIdentity> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read identity file: {:?}", path))?;
+    let content = Zeroizing::new(
+        std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read identity file: {:?}", path))?,
+    );
     parse_identity_str(&content)
         .with_context(|| format!("Failed to parse identity file: {:?}", path))
 }
@@ -116,7 +119,7 @@ pub fn parse_identity_str(content: &str) -> Result<ParsedIdentity> {
     }
 
     let sk = ferroseal_local_kms::parse_secret_key(content)?;
-    Ok(ParsedIdentity::X25519(sk))
+    Ok(ParsedIdentity::X25519(Zeroizing::new(sk)))
 }
 
 /// Unwrap the DEK from a container header using any combination of hybrid PQ identity,
@@ -134,7 +137,7 @@ pub fn unwrap_dek_from_header(
     }
 
     let classical_sk = match identity {
-        Some(ParsedIdentity::X25519(sk)) => Some(sk),
+        Some(ParsedIdentity::X25519(sk)) => Some(&**sk),
         _ => None,
     };
 

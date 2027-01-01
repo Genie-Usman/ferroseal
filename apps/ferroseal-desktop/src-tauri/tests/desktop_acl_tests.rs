@@ -167,23 +167,25 @@ use tauri::utils::acl::{
 };
 use tauri::utils::platform::Target;
 
-/// Commands the frontend dispatches through `invoke()` (see `ui/app.js`).
+/// Commands the frontend dispatches through `invoke()` (see `src/lib.rs` and `ui/app.js`).
 const APP_COMMANDS: &[&str] = &[
     "encrypt_file",
     "decrypt_file",
     "inspect_container",
+    "verify_container",
+    "rotate_container",
+    "quorum_split",
+    "quorum_reconstruct",
     "generate_keypair",
+    "generate_pq_keypair",
     "cancel_job",
     "get_hardware_info",
     "select_file",
     "select_save_file",
     "get_file_info",
     "open_in_folder",
+    "is_portable_mode",
     "open_url",
-    "get_machine_hwid",
-    "activate_license_key",
-    "get_license_status",
-    "deactivate_license_key",
 ];
 
 fn resolve_acl() -> Resolved {

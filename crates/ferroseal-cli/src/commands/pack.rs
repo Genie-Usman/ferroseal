@@ -1,9 +1,10 @@
 //! Pack command: packages an application into a single standalone Self-Decrypting Executable (SFX).
 //!
-//! Supports both the lightweight terminal stub (`ferroseal-sfx`) and the native Slint GUI
+//! Supports both the lightweight terminal stub (`ferroseal-sfx`) and the native OS GUI
 //! unlock stub (`ferroseal-sfx-gui`) with zero external compiler dependencies.
 
 use crate::cli::{CipherArg, PackArgs};
+use crate::commands::{collect_recipients, wrap_recipient_slot};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ferroseal_core::crypto::CipherSuite;
@@ -11,11 +12,12 @@ use ferroseal_core::format::{ContainerHeader, DEFAULT_CHUNK_SIZE, SFX_MAGIC};
 use ferroseal_core::hw::HardwareFeatures;
 use ferroseal_core::memory::SecretKey;
 use ferroseal_core::stream::SyncEncryptor;
-use ferroseal_local_kms::{KmsProvider, PassphraseProvider};
+use ferroseal_local_kms::MultiRecipientEnvelope;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 /// Execute the pack subcommand.
 pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> {
@@ -30,9 +32,19 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
         CipherArg::ChaCha20Poly1305 => CipherSuite::ChaCha20Poly1305,
     };
 
-    // 2. Resolve Passphrase
-    let passphrase =
-        resolve_passphrase(args.passphrase.as_deref(), args.passphrase_env.as_deref())?;
+    // 2. Collect optional asymmetric recipients & resolve passphrase
+    let parsed_recipients = collect_recipients(&args.recipients, &args.recipient_files)?;
+    let has_recipients = !parsed_recipients.is_empty();
+
+    let passphrase_opt =
+        if args.passphrase.is_some() || args.passphrase_env.is_some() || !has_recipients {
+            Some(resolve_passphrase(
+                args.passphrase.as_deref(),
+                args.passphrase_env.as_deref(),
+            )?)
+        } else {
+            None
+        };
 
     // 3. Encrypt target input into an authenticated .epkg container
     let in_file = File::open(&args.input)
@@ -50,7 +62,7 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
                 .progress_chars("#>-"),
         );
         pb.set_message(if args.gui {
-            "Packing Slint GUI SFX payload..."
+            "Packing native GUI SFX payload..."
         } else {
             "Encrypting payload..."
         });
@@ -58,27 +70,49 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
     };
 
     let dek = SecretKey::generate();
-    let kms_provider = PassphraseProvider::new_with_fresh_salt(
-        &passphrase,
-        args.kdf_memory_kib,
-        args.kdf_iterations,
-        args.kdf_parallelism,
-    )
-    .context("Failed to initialize Argon2id KDF provider")?;
+    let mut recipient_slots = Vec::new();
 
-    let wrapped_dek = kms_provider
-        .wrap_key(&dek)
-        .context("Failed to wrap DEK under derived KEK")?;
+    let (legacy_wrapped, legacy_salt) = if let Some(ref pass) = passphrase_opt {
+        let slot = MultiRecipientEnvelope::wrap_for_passphrase(
+            &dek,
+            pass,
+            args.kdf_memory_kib,
+            args.kdf_iterations,
+            args.kdf_parallelism,
+        )
+        .context("Failed to initialize Argon2id KDF provider")?;
+        let wrapped = slot.wrapped_dek.clone();
+        let salt = slot.kdf_salt;
+        recipient_slots.push(slot);
+        (wrapped, salt)
+    } else {
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&SecretKey::generate().as_bytes()[..16]);
+        (Vec::new(), salt)
+    };
+
+    for recipient in &parsed_recipients {
+        recipient_slots.push(wrap_recipient_slot(&dek, recipient)?);
+    }
+
+    let original_filename = args
+        .input
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "payload.exe".to_string());
 
     let mut header = ContainerHeader::new(
         cipher_suite,
         DEFAULT_CHUNK_SIZE,
-        wrapped_dek,
-        kms_provider.salt,
+        legacy_wrapped,
+        legacy_salt,
         args.kdf_memory_kib,
         args.kdf_iterations,
         args.kdf_parallelism,
     );
+    header.recipients = recipient_slots;
+    // Store full original filename inside authenticated header metadata (covered by Header-MAC)
+    header.set_custom_metadata("sfx_filename", &original_filename);
 
     let compression = match args.compress {
         crate::cli::CompressArg::None => ferroseal_core::compress::CompressionAlgorithm::None,
@@ -94,7 +128,7 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
         }
     }
 
-    // 4. Locate SFX Stub Binary (Slint GUI stub if --gui, otherwise CLI stub)
+    // 4. Locate SFX Stub Binary (Native GUI stub if --gui, otherwise CLI stub)
     let stub_bytes = resolve_stub_bytes(args.stub.as_deref(), args.gui)?;
     let stub_len = stub_bytes.len() as u64;
 
@@ -155,18 +189,12 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
     let payload_len = current_len.saturating_sub(stub_len);
 
     // 8. Build and write 64-Byte SFX Trailer
-    let original_filename = args
-        .input
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "payload.exe".to_string());
-
     let mut trailer = [0u8; 64];
     trailer[0..8].copy_from_slice(&stub_len.to_le_bytes());
     trailer[8..16].copy_from_slice(&payload_len.to_le_bytes());
 
     let masked_name =
-        ferroseal_core::format::mask_sfx_filename(&original_filename, &kms_provider.salt);
+        ferroseal_core::format::mask_sfx_filename(&original_filename, &header.kdf_salt);
     trailer[16..56].copy_from_slice(&masked_name);
     trailer[56..64].copy_from_slice(SFX_MAGIC);
 
@@ -183,7 +211,7 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
     }
 
     let total_sfx_size = stub_len + payload_len + 64;
-    let launcher_kind = if args.gui { "SlintGUI" } else { "Terminal" };
+    let launcher_kind = if args.gui { "NativeGUI" } else { "Terminal" };
 
     if json_mode {
         let json_result = serde_json::json!({
@@ -195,6 +223,7 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
             "payload_size": payload_len,
             "sfx_size": total_sfx_size,
             "cipher_suite": format!("{:?}", cipher_suite),
+            "recipient_count": header.recipients.len(),
         });
         println!("{json_result}");
     } else if !quiet_mode {
@@ -206,9 +235,10 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
             total_sfx_size as f64 / (1024.0 * 1024.0)
         );
         println!(
-            "  Target payload '{}' is protected with {:?} + Argon2id.",
+            "  Target payload '{}' is protected with {:?} ({} unlock slot(s)).",
             original_filename.cyan(),
-            cipher_suite
+            cipher_suite,
+            header.recipients.len()
         );
     }
 
@@ -233,19 +263,37 @@ fn resolve_stub_bytes(custom_stub: Option<&Path>, gui_mode: bool) -> Result<Vec<
     let bin_name = bin_base.to_string();
 
     let mut candidates = Vec::new();
+    // 1. Prefer release/installed stub next to current binary (skip if running from target/debug)
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(dir) = current_exe.parent() {
-            candidates.push(dir.join(&bin_name));
+            let is_debug_dir = dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("debug"));
+            if !is_debug_dir {
+                candidates.push(dir.join(&bin_name));
+                candidates.push(dir.join("sfx-stubs").join(&bin_name));
+            }
         }
     }
 
+    // 2. Prefer stripped release builds in workspace
     candidates.push(PathBuf::from(format!("target/release/{bin_name}")));
-    candidates.push(PathBuf::from(format!("target/debug/{bin_name}")));
     candidates.push(PathBuf::from(format!("../target/release/{bin_name}")));
-    candidates.push(PathBuf::from(format!("../target/debug/{bin_name}")));
+
+    // 3. Fallback to debug builds only during local development
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(current_exe) = std::env::current_exe() {
+            if let Some(dir) = current_exe.parent() {
+                candidates.push(dir.join(&bin_name));
+            }
+        }
+        candidates.push(PathBuf::from(format!("target/debug/{bin_name}")));
+        candidates.push(PathBuf::from(format!("../target/debug/{bin_name}")));
+    }
 
     for candidate in candidates {
-        if candidate.exists() {
+        if candidate.exists() && candidate.is_file() {
             if let Ok(bytes) = std::fs::read(&candidate) {
                 return Ok(bytes);
             }
@@ -253,36 +301,43 @@ fn resolve_stub_bytes(custom_stub: Option<&Path>, gui_mode: bool) -> Result<Vec<
     }
 
     bail!(
-        "Could not locate '{bin_name}' launcher stub binary. Build it first with `cargo build -p {bin_base}` or pass --stub <path>."
+        "Could not locate '{bin_name}' launcher stub binary. Build it with `cargo build --release -p {bin_base}` or pass --stub <path>."
     )
 }
 
-fn resolve_passphrase(passphrase_arg: Option<&str>, env_var_arg: Option<&str>) -> Result<String> {
+fn resolve_passphrase(
+    passphrase_arg: Option<&str>,
+    env_var_arg: Option<&str>,
+) -> Result<Zeroizing<String>> {
     if let Some(pass) = passphrase_arg {
-        return Ok(pass.to_string());
+        return Ok(Zeroizing::new(pass.to_string()));
     }
 
     if let Some(var_name) = env_var_arg {
         let val = std::env::var(var_name)
             .with_context(|| format!("Environment variable '{var_name}' not found"))?;
-        return Ok(val);
+        return Ok(Zeroizing::new(val));
     }
 
     if std::io::stdin().is_terminal() {
-        let prompt_pass = rpassword::prompt_password("Enter encryption passkey for SFX: ")
-            .context("Failed to read passkey from terminal")?;
+        let prompt_pass = Zeroizing::new(
+            rpassword::prompt_password("Enter encryption passkey for SFX: ")
+                .context("Failed to read passkey from terminal")?,
+        );
         if prompt_pass.is_empty() {
             bail!("Passkey cannot be empty");
         }
-        let confirm_pass = rpassword::prompt_password("Confirm encryption passkey: ")
-            .context("Failed to read passkey confirmation")?;
-        if prompt_pass != confirm_pass {
+        let confirm_pass = Zeroizing::new(
+            rpassword::prompt_password("Confirm encryption passkey: ")
+                .context("Failed to read passkey confirmation")?,
+        );
+        if *prompt_pass != *confirm_pass {
             bail!("Passkey confirmation does not match");
         }
         return Ok(prompt_pass);
     }
 
-    bail!("Passkey required. Specify --passphrase or --passphrase-env.")
+    bail!("Passkey required. Specify --passphrase, --passphrase-env, or --recipient.")
 }
 
 trait IsTerminalCheck {

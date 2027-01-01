@@ -45,36 +45,49 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
         // 2. Initialize cipher
         let cipher = create_cipher(header.cipher_suite, dek);
 
-        // 3. Index chunk offsets
+        // 3. Index chunk offsets and validate exact stream framing against total length
+        let total_stream_len = reader.seek(SeekFrom::End(0))?;
         let mut chunk_offsets = Vec::new();
         let mut plaintext_total_len: u64 = 0;
         let mut current_pos = header_len;
 
         loop {
+            if current_pos == total_stream_len {
+                break;
+            }
+            if current_pos > total_stream_len {
+                return Err(CoreError::TruncatedStream);
+            }
             reader.seek(SeekFrom::Start(current_pos))?;
             let mut len_buf = [0u8; 4];
-            match reader.read_exact(&mut len_buf) {
-                Ok(()) => {
-                    let chunk_ct_len = u64::from(u32::from_be_bytes(len_buf));
-                    chunk_offsets.push(current_pos);
-
-                    if chunk_ct_len < 16 || chunk_ct_len > max_frame_len {
-                        return Err(CoreError::CryptoError(
-                            "Corrupted or out-of-bounds chunk ciphertext length".into(),
-                        ));
-                    }
-                    plaintext_total_len = plaintext_total_len
-                        .checked_add(chunk_ct_len - 16)
-                        .ok_or_else(|| {
-                            CoreError::CryptoError("Plaintext length overflow".into())
-                        })?;
-                    current_pos = current_pos
-                        .checked_add(4 + chunk_ct_len)
-                        .ok_or_else(|| CoreError::CryptoError("Chunk offset overflow".into()))?;
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(CoreError::Io(e)),
+            if reader.read(&mut len_buf[..1])? == 0 {
+                break;
             }
+            reader
+                .read_exact(&mut len_buf[1..])
+                .map_err(|_| CoreError::AuthFailure)?;
+
+            let chunk_ct_len = u64::from(u32::from_be_bytes(len_buf));
+            if chunk_ct_len < 16 || chunk_ct_len > max_frame_len {
+                return Err(CoreError::CryptoError(
+                    "Corrupted or out-of-bounds chunk ciphertext length".into(),
+                ));
+            }
+            let next_pos = current_pos
+                .checked_add(4 + chunk_ct_len)
+                .ok_or_else(|| CoreError::CryptoError("Chunk offset overflow".into()))?;
+            if next_pos > total_stream_len {
+                return Err(CoreError::TruncatedStream);
+            }
+            chunk_offsets.push(current_pos);
+            plaintext_total_len = plaintext_total_len
+                .checked_add(chunk_ct_len - 16)
+                .ok_or_else(|| CoreError::CryptoError("Plaintext length overflow".into()))?;
+            current_pos = next_pos;
+        }
+
+        if chunk_offsets.is_empty() {
+            return Err(CoreError::TruncatedStream);
         }
 
         Ok(Self {

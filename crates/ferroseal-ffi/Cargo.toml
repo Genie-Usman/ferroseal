@@ -6,6 +6,7 @@ authors.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "FerroSeal C-ABI and cross-language FFI bindings for .epkg encrypted containers"
 
 [lib]
@@ -18,9 +19,9 @@ zeroize = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

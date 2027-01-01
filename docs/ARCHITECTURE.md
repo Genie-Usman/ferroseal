@@ -20,21 +20,29 @@ FerroSeal is structured as a modular Cargo workspace separating pure cryptograph
 |  Keyring, Rotate)  |   |    Seekable Reader)  |   |    Vault Transit)   |
 +---------+----------+   +----------------------+   +---------------------+
           |
-          +---------------------+------------------------+
-          |                     |                        |
-          v                     v                        v
-+------------------------+ +---------------+  +-------------------+
-|ferroseal-crypto-agility| | ferroseal-sfx |  |   ferroseal-ffi   |
-|  (X25519 + ML-KEM-768) | |  (SFX Stub)   |  |  (C-ABI Library)  |
-+---------+--------------+ +---------------+  +-------------------+
+          +----------------------------------------------+
+          |                                              |
+          v                                              v
++------------------------+                    +-------------------+
+|ferroseal-crypto-agility|                    |   ferroseal-ffi   |
+|  (X25519 + ML-KEM-768) |                    |  (C-ABI Library)  |
++---------+--------------+                    +-------------------+
           |
-          +-----------------------------+
-          |                             |
-          v                             v
-+--------------------+       +---------------------+
-|   ferroseal-cli    |       |  ferroseal-desktop  |
-| (CLI: `ferroseal`) |       |    (Tauri v2 GUI)   |
-+--------------------+       +---------------------+
+          +------------------+-------------------+-------------------+
+          |                  |                   |                   |
+          v                  v                   v                   v
++--------------------+ +--------------+ +-----------------+ +-------------------+
+|   ferroseal-cli    | | ferroseal-sfx| | ferroseal-wasm  | | ferroseal-desktop |
+| (CLI: `ferroseal`) | | (CLI Stub +  | | (wasm32 Browser | |  (Tauri v2 GUI)   |
++--------------------+ |  SFX Runtime)| |   Playground)   | +-------------------+
+                       +------+-------+ +-----------------+
+                              |
+                              v
+                    +-------------------+
+                    | ferroseal-sfx-gui |
+                    | (Native OS GUI    |
+                    |  SFX Launcher)    |
+                    +-------------------+
 ```
 
 ## Streaming Pipelines (`ferroseal-core::stream`)

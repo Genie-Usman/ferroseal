@@ -25,6 +25,8 @@ class Ferroseal < Formula
 
   def install
     bin.install "ferroseal"
+    bin.install "ferroseal-sfx" if File.exist?("ferroseal-sfx")
+    bin.install "ferroseal-sfx-gui" if File.exist?("ferroseal-sfx-gui")
   end
 
   test do

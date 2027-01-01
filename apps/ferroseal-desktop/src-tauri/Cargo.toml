@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "FerroSeal cross-platform offline desktop GUI for post-quantum .epkg encrypted containers"
 
 [lib]

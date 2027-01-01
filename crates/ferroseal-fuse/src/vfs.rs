@@ -1,7 +1,5 @@
 //! Virtual filesystem mount manager and inode directory tree.
 
-#![allow(clippy::missing_panics_doc)]
-
 use crate::seekable::SeekableChunkReader;
 use ferroseal_core::error::{CoreError, Result};
 use ferroseal_core::memory::SecretKey;
@@ -53,7 +51,10 @@ impl VirtualEpkgMount {
             reader: Mutex::new(reader),
         });
 
-        let mut mounted = self.mounted_files.lock().unwrap();
+        let mut mounted = self
+            .mounted_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mounted.insert(virtual_name.into(), entry);
         Ok(())
     }
@@ -64,7 +65,10 @@ impl VirtualEpkgMount {
     /// Returns `CoreError` if virtual file not found or chunk decryption fails.
     pub fn read(&self, virtual_name: &str, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let entry = {
-            let mounted = self.mounted_files.lock().unwrap();
+            let mounted = self
+                .mounted_files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             mounted.get(virtual_name).cloned().ok_or_else(|| {
                 CoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -73,14 +77,20 @@ impl VirtualEpkgMount {
             })?
         };
 
-        let mut reader = entry.reader.lock().unwrap();
+        let mut reader = entry
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reader.read_at(offset, buf)
     }
 
     /// Unmount a virtual file.
     #[must_use]
     pub fn unmount(&self, virtual_name: &str) -> bool {
-        let mut mounted = self.mounted_files.lock().unwrap();
+        let mut mounted = self
+            .mounted_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mounted.remove(virtual_name).is_some()
     }
 }

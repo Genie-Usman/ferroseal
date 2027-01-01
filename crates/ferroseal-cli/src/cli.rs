@@ -382,6 +382,14 @@ pub struct PackArgs {
     #[arg(long)]
     pub passphrase_env: Option<String>,
 
+    /// Public key recipient(s) for asymmetric SFX unlock (X25519 `epkg-pub:...` or Hybrid `epkg-pq-pub:...`)
+    #[arg(short = 'R', long = "recipient", action = clap::ArgAction::Append)]
+    pub recipients: Vec<String>,
+
+    /// Path(s) to file(s) containing recipient public keys (X25519 or Hybrid ML-KEM-768)
+    #[arg(long = "recipient-file", action = clap::ArgAction::Append)]
+    pub recipient_files: Vec<PathBuf>,
+
     /// Cipher suite to use for chunk authenticated encryption
     #[arg(short, long, value_enum, default_value_t = CipherArg::Auto)]
     pub cipher: CipherArg,
@@ -418,8 +426,8 @@ pub struct PackArgs {
     #[arg(long = "tag", action = clap::ArgAction::Append)]
     pub tags: Vec<String>,
 
-    /// Wrap the payload with the native Slint GUI unlock stub (`ferroseal-sfx-gui`) instead of the terminal stub
-    #[arg(long = "gui", alias = "slint")]
+    /// Wrap the payload with the lightweight native OS GUI unlock stub (`ferroseal-sfx-gui`)
+    #[arg(long = "gui", alias = "native-gui")]
     pub gui: bool,
 }
 
