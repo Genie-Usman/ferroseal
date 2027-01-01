@@ -12,8 +12,8 @@ description = "FerroSeal C-ABI and cross-language FFI bindings for .epkg encrypt
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-ferroseal-core = { workspace = true }
-ferroseal-local-kms = { workspace = true }
+ferroseal-core = { workspace = true, default-features = true }
+ferroseal-local-kms = { workspace = true, default-features = true }
 zeroize = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

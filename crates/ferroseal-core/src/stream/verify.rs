@@ -8,9 +8,12 @@ use crate::crypto::{create_cipher, derive_chunk_nonce, ChunkAad, CipherSuite};
 use crate::error::{CoreError, Result};
 use crate::format::ContainerHeader;
 use crate::memory::SecretKey;
+#[cfg(feature = "parallel")]
 use crate::stream::ParallelConfig;
+#[cfg(feature = "parallel")]
 use crossbeam_channel::{bounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "parallel")]
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 
@@ -126,11 +129,13 @@ impl SyncVerifier {
     }
 }
 
+#[cfg(feature = "parallel")]
 struct VerifyJob {
     chunk_index: u64,
     ciphertext: Vec<u8>,
 }
 
+#[cfg(feature = "parallel")]
 struct VerifiedChunk {
     chunk_index: u64,
     is_final: bool,
@@ -138,8 +143,10 @@ struct VerifiedChunk {
 }
 
 /// Multi-worker parallel container verifier.
+#[cfg(feature = "parallel")]
 pub struct ParallelStreamVerifier;
 
+#[cfg(feature = "parallel")]
 impl ParallelStreamVerifier {
     /// Concurrently verify all chunk AEAD tags across worker threads.
     ///

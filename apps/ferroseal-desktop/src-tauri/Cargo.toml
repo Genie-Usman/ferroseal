@@ -21,9 +21,9 @@ default = []
 embed-sfx = []
 
 [dependencies]
-ferroseal-core = { workspace = true }
-ferroseal-local-kms = { workspace = true }
-ferroseal-crypto-agility = { workspace = true }
+ferroseal-core = { workspace = true, default-features = true }
+ferroseal-local-kms = { workspace = true, default-features = true }
+ferroseal-crypto-agility = { workspace = true, default-features = true }
 
 tauri = { version = "2.1", features = ["wry"] }
 tauri-plugin-dialog = "2.7"

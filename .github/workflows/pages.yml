@@ -1,0 +1,67 @@
+name: Deploy WASM Playground (GitHub Pages)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/ferroseal-core/**"
+      - "crates/ferroseal-local-kms/**"
+      - "crates/ferroseal-crypto-agility/**"
+      - "crates/ferroseal-wasm/**"
+      - "web/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build WASM Playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Compile ferroseal-wasm for browser
+        run: wasm-pack build crates/ferroseal-wasm --release --target web --out-dir ../../web/pkg
+
+      - name: Remove wasm-pack gitignore so Pages serves pkg/
+        run: rm -f web/pkg/.gitignore
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FerroSeal — Post-Quantum File Encryption in WebAssembly</title>
+  <meta name="description" content="Encrypt, decrypt, inspect, and verify post-quantum ML-KEM-768 .epkg containers 100% client-side in your browser using Rust and WebAssembly." />
+  <link rel="icon" type="image/png" href="./icon.png" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">
+          <img src="./icon.png" alt="FerroSeal pixel-art Doge mascot with emerald shield laptop" width="44" height="44" fetchpriority="high" />
+        </div>
+        <div>
+          <div class="brand-name">
+            FerroSeal <span class="badge">WASM</span>
+          </div>
+          <p class="brand-sub">Post-Quantum <code>.epkg</code> Encryption • 100% Local in Your Browser</p>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <span class="status-pill" id="wasmStatus" role="status" aria-live="polite">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="wasmStatusText">Loading Rust WASM engine…</span>
+        </span>
+        <a class="gh-link" href="https://github.com/Genie-Usman/ferroseal" target="_blank" rel="noopener noreferrer">
+          GitHub ↗
+        </a>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>Try Post-Quantum <code>.epkg</code> Encryption — Zero Server, Zero Upload</h1>
+        <p>
+          Compiled directly from Rust (<code>ferroseal-wasm</code>) to WebAssembly. Encrypt with
+          <code>AES-256-GCM</code> / <code>ChaCha20-Poly1305</code>, hybrid <code>X25519 + ML-KEM-768</code>
+          (NIST FIPS 203), and Shamir <code>M-of-N</code> recovery shares. Files produced here are
+          100% compatible with the native <code>ferroseal</code> CLI and Desktop app.
+        </p>
+      </section>
+
+      <nav class="tabs" role="tablist" aria-label="FerroSeal Playground Tools">
+        <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="encrypt">Encrypt</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="decrypt">Decrypt</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="inspect">Inspect &amp; Verify</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="keys">PQ Keys</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="quorum">Shamir Quorum</button>
+      </nav>
+
+      <!-- ENCRYPT -->
+      <section class="panel active" id="panel-encrypt" aria-labelledby="heading-encrypt">
+        <div class="card">
+          <h2 id="heading-encrypt">Encrypt File or Text into <code>.epkg</code></h2>
+
+          <div class="dropzone" id="encDropzone">
+            <input type="file" id="encFile" class="sr-only" />
+            <label for="encFile" class="dropzone-label">
+              <strong>Choose a file</strong> or drag &amp; drop here
+              <span class="muted" id="encFileInfo">Or type plaintext below if no file is selected</span>
+            </label>
+          </div>
+
+          <div class="field">
+            <label for="encText">Plaintext Message (used if no file is selected)</label>
+            <textarea id="encText" placeholder="Type secret text to seal into an authenticated .epkg container…"></textarea>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="encPass">Passphrase (Argon2id)</label>
+              <input id="encPass" type="password" autocomplete="new-password" placeholder="Optional if using a recipient public key" />
+            </div>
+            <div class="field">
+              <label for="encCipher">AEAD Cipher Suite</label>
+              <select id="encCipher">
+                <option value="aes256gcm" selected>AES-256-GCM</option>
+                <option value="chacha20poly1305">ChaCha20-Poly1305</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="encRecipient">Recipient Public Key (optional — <code>epkg-pq-pub:…</code> or <code>epkg-pub:…</code>)</label>
+            <input id="encRecipient" type="text" class="mono" placeholder="Paste Hybrid ML-KEM-768 or X25519 public key (comma-separated for multiple)" />
+          </div>
+
+          <div class="actions">
+            <button class="btn primary" id="btnEncrypt" type="button">Seal &amp; Download .epkg</button>
+          </div>
+
+          <div class="result hidden" id="encResult" role="status" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- DECRYPT -->
+      <section class="panel" id="panel-decrypt" aria-labelledby="heading-decrypt">
+        <div class="card">
+          <h2 id="heading-decrypt">Authenticate &amp; Decrypt <code>.epkg</code> Container</h2>
+
+          <div class="dropzone" id="decDropzone">
+            <input type="file" id="decFile" class="sr-only" accept=".epkg,application/octet-stream" />
+            <label for="decFile" class="dropzone-label">
+              <strong>Select an <code>.epkg</code> container</strong> or drag &amp; drop here
+              <span class="muted" id="decFileInfo">Decrypted entirely inside browser memory</span>
+            </label>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="decPass">Passphrase</label>
+              <input id="decPass" type="password" autocomplete="current-password" placeholder="Container passphrase" />
+            </div>
+            <div class="field">
+              <label for="decSecret">Or Recipient Secret Key</label>
+              <input id="decSecret" type="password" autocomplete="off" class="mono" placeholder="epkg-pq-sec:… or epkg-sec:…" />
+            </div>
+          </div>
+
+          <div class="actions">
+            <button class="btn primary" id="btnDecrypt" type="button">Decrypt &amp; Download</button>
+          </div>
+
+          <div class="result hidden" id="decResult" role="status" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- INSPECT & VERIFY -->
+      <section class="panel" id="panel-inspect" aria-labelledby="heading-inspect">
+        <div class="card">
+          <h2 id="heading-inspect">Inspect Header &amp; Verify Integrity</h2>
+
+          <div class="dropzone" id="inspDropzone">
+            <input type="file" id="inspFile" class="sr-only" accept=".epkg,application/octet-stream" />
+            <label for="inspFile" class="dropzone-label">
+              <strong>Select an <code>.epkg</code> container</strong> to inspect its Protobuf header
+              <span class="muted" id="inspFileInfo">Header inspection requires no key</span>
+            </label>
+          </div>
+
+          <div class="result hidden" id="inspHeaderOut" role="status" aria-live="polite"></div>
+
+          <div class="divider"></div>
+          <h3>Zero-Plaintext Cryptographic Verification</h3>
+          <div class="grid-2">
+            <div class="field">
+              <label for="verPass">Passphrase</label>
+              <input id="verPass" type="password" autocomplete="current-password" placeholder="Container passphrase" />
+            </div>
+            <div class="field">
+              <label for="verSecret">Or Recipient Secret Key</label>
+              <input id="verSecret" type="password" autocomplete="off" class="mono" placeholder="epkg-pq-sec:… or epkg-sec:…" />
+            </div>
+          </div>
+
+          <div class="actions">
+            <button class="btn secondary" id="btnVerify" type="button">Verify Header-MAC &amp; All Chunk Tags</button>
+          </div>
+
+          <div class="result hidden" id="verResult" role="status" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- PQ KEYS -->
+      <section class="panel" id="panel-keys" aria-labelledby="heading-keys">
+        <div class="card">
+          <h2 id="heading-keys">Generate Post-Quantum &amp; Classical Keypairs</h2>
+          <p class="muted-p">Keys are generated locally using your browser's CSPRNG (<code>crypto.getRandomValues</code> via <code>getrandom/js</code>).</p>
+
+          <div class="actions">
+            <button class="btn primary" id="btnGenPq" type="button">Generate Hybrid ML-KEM-768 + X25519</button>
+            <button class="btn secondary" id="btnGenX25519" type="button">Generate Classical X25519</button>
+            <button class="btn secondary" id="btnUseInEncrypt" type="button">Use Public Key in Encrypt →</button>
+          </div>
+
+          <div class="field">
+            <label for="keyPub">Public Key (safe to share)</label>
+            <div class="input-row">
+              <input id="keyPub" type="text" class="mono" readonly placeholder="Click a generate button above…" />
+              <button class="btn secondary" id="btnCopyPub" type="button">Copy</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="keySec">Secret Key (keep private)</label>
+            <div class="input-row">
+              <input id="keySec" type="text" class="mono" readonly placeholder="Generated locally in browser memory only" />
+              <button class="btn secondary" id="btnCopySec" type="button">Copy</button>
+            </div>
+          </div>
+
+          <div class="result hidden" id="keyResult" role="status" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- QUORUM -->
+      <section class="panel" id="panel-quorum" aria-labelledby="heading-quorum">
+        <div class="card">
+          <h2 id="heading-quorum">Shamir M-of-N Break-Glass Quorum (<code>GF(256)</code>)</h2>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="quorumM">Threshold (M required)</label>
+              <input id="quorumM" type="number" min="2" max="255" value="3" />
+            </div>
+            <div class="field">
+              <label for="quorumN">Total Shares (N minted)</label>
+              <input id="quorumN" type="number" min="2" max="255" value="5" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="quorumSecret">Optional 32-Byte Hex Secret (blank = random)</label>
+            <input id="quorumSecret" type="text" class="mono" placeholder="64 hex chars (optional)" />
+          </div>
+
+          <div class="actions">
+            <button class="btn primary" id="btnQuorumSplit" type="button">Split Secret into Shares</button>
+          </div>
+
+          <div class="field">
+            <label for="quorumShares">Armored Recovery Shares (one per line)</label>
+            <textarea id="quorumShares" class="mono" placeholder="Generated shares appear here — paste any M shares to reconstruct…"></textarea>
+          </div>
+
+          <div class="actions">
+            <button class="btn secondary" id="btnQuorumReconstruct" type="button">Reconstruct Secret</button>
+          </div>
+
+          <div class="result hidden" id="quorumResult" role="status" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <section class="faq" aria-label="Security and Compatibility Notes">
+        <details name="playground-info">
+          <summary>How is this 100% client-side?</summary>
+          <p>
+            This page is a static site with zero backend APIs. All cryptography executes inside your browser tab
+            via WebAssembly compiled directly from the open-source <code>ferroseal-wasm</code> Rust crate.
+            Open DevTools → Network while encrypting to verify zero bytes leave your device.
+          </p>
+        </details>
+        <details name="playground-info">
+          <summary>CLI &amp; Desktop Interoperability</summary>
+          <p>
+            Containers encrypted here use the exact <code>.epkg</code> v3 wire specification and decrypt cleanly
+            with <code>ferroseal decrypt</code> (CLI) or the FerroSeal Desktop app. Note that WASM builds omit
+            C Zstd compression, so containers created here use uncompressed AEAD chunks (fully readable everywhere).
+          </p>
+        </details>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>FerroSeal • Dual-licensed MIT / Apache-2.0</span>
+      <span>Built with Rust + WebAssembly (<code>wasm32-unknown-unknown</code>)</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

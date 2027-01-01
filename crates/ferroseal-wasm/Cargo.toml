@@ -1,0 +1,32 @@
+[package]
+name = "ferroseal-wasm"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "FerroSeal WebAssembly (wasm32-unknown-unknown) bindings for post-quantum .epkg encryption in browsers"
+keywords = ["ferroseal", "wasm", "webassembly", "post-quantum", "encryption"]
+categories = ["cryptography", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ferroseal-core = { workspace = true }
+ferroseal-local-kms = { workspace = true }
+ferroseal-crypto-agility = { workspace = true }
+wasm-bindgen = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
+[lints]
+workspace = true

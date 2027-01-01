@@ -26,43 +26,55 @@ impl KeystoreProvider {
     /// # Errors
     /// Returns `CoreError::CryptoError` on keystore access failure.
     pub fn open_or_create(service: &str, key_id: &str) -> Result<Self> {
-        let entry = keyring::Entry::new(service, key_id)
-            .map_err(|e| CoreError::CryptoError(format!("Failed to open keyring entry: {e}")))?;
+        #[cfg(feature = "os-keyring")]
+        {
+            let entry = keyring::Entry::new(service, key_id).map_err(|e| {
+                CoreError::CryptoError(format!("Failed to open keyring entry: {e}"))
+            })?;
 
-        let kek = match entry.get_password() {
-            Ok(hex_secret) => {
-                let bytes = hex::decode(&hex_secret).map_err(|_| {
-                    CoreError::CryptoError("Corrupted hex secret in OS keystore".into())
-                })?;
-                if bytes.len() != 32 {
-                    return Err(CoreError::CryptoError(
-                        "Invalid key length in OS keystore".into(),
-                    ));
+            let kek = match entry.get_password() {
+                Ok(hex_secret) => {
+                    let bytes = hex::decode(&hex_secret).map_err(|_| {
+                        CoreError::CryptoError("Corrupted hex secret in OS keystore".into())
+                    })?;
+                    if bytes.len() != 32 {
+                        return Err(CoreError::CryptoError(
+                            "Invalid key length in OS keystore".into(),
+                        ));
+                    }
+                    let mut key_arr = [0u8; 32];
+                    key_arr.copy_from_slice(&bytes);
+                    SecretKey::new(key_arr)
                 }
-                let mut key_arr = [0u8; 32];
-                key_arr.copy_from_slice(&bytes);
-                SecretKey::new(key_arr)
-            }
-            Err(keyring::Error::NoEntry) => {
-                let new_key = SecretKey::generate();
-                let hex_secret = hex::encode(new_key.as_bytes());
-                entry.set_password(&hex_secret).map_err(|e| {
-                    CoreError::CryptoError(format!("Failed to save key in OS keystore: {e}"))
-                })?;
-                new_key
-            }
-            Err(e) => {
-                return Err(CoreError::CryptoError(format!(
-                    "OS keystore query failed: {e}"
-                )))
-            }
-        };
+                Err(keyring::Error::NoEntry) => {
+                    let new_key = SecretKey::generate();
+                    let hex_secret = hex::encode(new_key.as_bytes());
+                    entry.set_password(&hex_secret).map_err(|e| {
+                        CoreError::CryptoError(format!("Failed to save key in OS keystore: {e}"))
+                    })?;
+                    new_key
+                }
+                Err(e) => {
+                    return Err(CoreError::CryptoError(format!(
+                        "OS keystore query failed: {e}"
+                    )))
+                }
+            };
 
-        Ok(Self {
-            service_name: service.to_string(),
-            key_id: key_id.to_string(),
-            kek,
-        })
+            Ok(Self {
+                service_name: service.to_string(),
+                key_id: key_id.to_string(),
+                kek,
+            })
+        }
+
+        #[cfg(not(feature = "os-keyring"))]
+        {
+            let _ = (service, key_id);
+            Err(CoreError::CryptoError(
+                "OS keystore is not enabled in this build (missing 'os-keyring' feature)".into(),
+            ))
+        }
     }
 
     /// Create from a pre-loaded `SecretKey` (in-memory or testing).

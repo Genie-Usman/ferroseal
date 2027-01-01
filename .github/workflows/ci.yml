@@ -69,6 +69,22 @@ jobs:
       - name: Check ferroseal-desktop compiles
         run: cargo check -p ferroseal-desktop
 
+  wasm-check:
+    name: WebAssembly (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check ferroseal-wasm compiles for wasm32
+        run: cargo check -p ferroseal-wasm --target wasm32-unknown-unknown
+
   security-audit:
     name: Security Audit & License Check
     runs-on: ubuntu-latest

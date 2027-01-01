@@ -11,6 +11,10 @@ description = "FerroSeal cryptographic agility and hybrid post-quantum key encap
 keywords = ["ferroseal", "post-quantum", "ml-kem", "kem", "cryptography"]
 categories = ["cryptography"]
 
+[features]
+default = ["full"]
+full = ["ferroseal-core/default", "ferroseal-local-kms/default"]
+
 [dependencies]
 ferroseal-core = { workspace = true }
 ferroseal-local-kms = { workspace = true }
@@ -25,6 +29,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 hex = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

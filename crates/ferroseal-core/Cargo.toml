@@ -11,6 +11,12 @@ description = "FerroSeal core streaming AEAD encryption engine and .epkg contain
 keywords = ["ferroseal", "encryption", "aead", "cryptography", "streaming"]
 categories = ["cryptography", "encoding"]
 
+[features]
+default = ["async-stream", "parallel", "zstd-compress"]
+async-stream = ["dep:tokio"]
+parallel = ["dep:crossbeam-channel"]
+zstd-compress = ["dep:zstd"]
+
 [dependencies]
 prost = { workspace = true }
 bytes = { workspace = true }
@@ -21,14 +27,17 @@ chacha20poly1305 = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 rand = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
-crossbeam-channel = { workspace = true }
-zstd = { workspace = true }
+crossbeam-channel = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_Foundation"] }

@@ -35,6 +35,7 @@ scratch/
 .env
 .env.*
 ROADMAP.md
+web/pkg/
 
 
 # Python bytecode

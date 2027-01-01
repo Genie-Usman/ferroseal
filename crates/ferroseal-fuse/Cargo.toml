@@ -9,7 +9,7 @@ repository.workspace = true
 description = "FerroSeal virtual filesystem and seekable random-access decryption reader for .epkg containers"
 
 [dependencies]
-ferroseal-core = { workspace = true }
+ferroseal-core = { workspace = true, default-features = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

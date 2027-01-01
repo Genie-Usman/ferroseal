@@ -1,14 +1,20 @@
 <div align="center">
 
+<img src="apps/ferroseal-desktop/ui/assets/icon.png" alt="FerroSeal Mascot" width="128" height="128" />
+
 # FerroSeal
 
-**Post-Quantum Streaming Encrypted Container Engine, CLI, C-ABI & Offline Desktop Suite in Rust (`.epkg`)**
+**Post-Quantum Streaming Encrypted Container Engine, CLI, WebAssembly, C-ABI & Offline Desktop Suite in Rust (`.epkg`)**
 
 [![Rust](https://img.shields.io/badge/Rust-1.83%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](#license)
+[![Release](https://img.shields.io/github/v/release/Genie-Usman/ferroseal?color=10b981)](https://github.com/Genie-Usman/ferroseal/releases)
 [![CI](https://github.com/Genie-Usman/ferroseal/actions/workflows/ci.yml/badge.svg)](https://github.com/Genie-Usman/ferroseal/actions/workflows/ci.yml)
 [![Post-Quantum](https://img.shields.io/badge/KEM-X25519%20%2B%20ML--KEM--768-10b981.svg)](docs/SPEC.md)
+[![WebAssembly](https://img.shields.io/badge/WASM-Browser%20Playground-654ff0.svg)](https://genie-usman.github.io/ferroseal/)
 [![Memory Safe](https://img.shields.io/badge/Pure%20Crypto-forbid(unsafe__code)-brightgreen.svg)](SECURITY.md)
+
+**[Download Prebuilt Binaries](https://github.com/Genie-Usman/ferroseal/releases) • [Try Browser WASM Playground](https://genie-usman.github.io/ferroseal/) • [Container Spec](docs/SPEC.md) • [Security Policy](SECURITY.md)**
 
 </div>
 
@@ -25,7 +31,7 @@ It bridges the gap between simple single-file encryptors (like `age`) and legacy
 - **M-of-N Break-Glass Recovery (`ferroseal quorum`):** Built-in Shamir's Secret Sharing over `GF(256)` for threshold disaster recovery.
 - **Multi-File Encrypted Packages & Random Access:** Pack directory trees with an authenticated manifest and read individual entries on demand (`PackageArchive` / `ferroseal-ffi`).
 - **Memory Hygiene:** Automatic zeroization (`zeroize` / `secrecy`), constant-time tag checks (`subtle`), and OS physical page locking (`mlock` / `VirtualLock`).
-- **Zero-Telemetry Desktop GUI:** Optional Tauri v2 offline desktop app (`FerroSeal Desktop`) with hardware acceleration detection (AES-NI / AVX2 / NEON).
+- **Zero-Telemetry Desktop GUI & Browser WASM Playground:** Optional Tauri v2 offline desktop app (`FerroSeal Desktop`) with hardware acceleration detection (AES-NI / AVX2 / NEON), plus a 100% client-side WebAssembly (`ferroseal-wasm`) browser playground.
 
 > **Security & Audit Notice:** FerroSeal builds on widely vetted Rust cryptographic primitives (`aes-gcm`, `chacha20poly1305`, `argon2`, `x25519-dalek`, `ml-kem`), but the `.epkg` container implementation has **not yet undergone an independent third-party security audit**. See [SECURITY.md](SECURITY.md) for the full threat model and responsible disclosure process.
 
@@ -41,16 +47,16 @@ It bridges the gap between simple single-file encryptors (like `age`) and legacy
 | Zero-disk-write integrity verification (`verify`) | No | Partial | No | **Yes** |
 | Built-in M-of-N Shamir quorum recovery | No | No | No | **Yes** |
 | Multi-file encrypted archive + C-ABI library | No | No | Archive only | **Yes** |
-| Offline Desktop GUI | No | Third-party | Basic | **Yes** |
+| Offline Desktop GUI + Browser WASM Playground | No | Third-party | Basic | **Yes** |
 
 ---
 
 ## Quickstart
 
-### Prerequisites
-- Rust toolchain **1.83+** (`rustup` / `cargo`)
+### Install Prebuilt Binaries (Recommended)
+Download prebuilt `ferroseal` CLI archives (Linux, macOS, Windows) and `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/Genie-Usman/ferroseal/releases)**, or try it immediately with zero install in the **[WebAssembly Browser Playground](https://genie-usman.github.io/ferroseal/)**.
 
-### Build the CLI
+### Build from Source (Rust 1.83+)
 ```bash
 git clone https://github.com/Genie-Usman/ferroseal.git
 cd ferroseal
@@ -93,6 +99,7 @@ ferroseal decrypt backup.tar.epkg --output backup.tar
 | [`ferroseal-crypto-agility`](crates/ferroseal-crypto-agility) | **Core** | `#![forbid(unsafe_code)]` | Hybrid `X25519 + ML-KEM-768` post-quantum KEM, algorithm registry, security profiles |
 | [`ferroseal-local-kms`](crates/ferroseal-local-kms) | **Core** | `policy.rs` (`libc::getuid` on Unix) | Argon2id passphrase KDF, keyfiles, OS keyring, Shamir quorum, multi-recipient envelopes, header rotation |
 | [`ferroseal-cli`](crates/ferroseal-cli) | **Core** | `#![forbid(unsafe_code)]` | `ferroseal` command-line tool (`encrypt`, `decrypt`, `verify`, `inspect`, `rotate`, `keygen`, `quorum`, `pack`, `info`) |
+| [`ferroseal-wasm`](crates/ferroseal-wasm) | **Beta** | `#![forbid(unsafe_code)]` | `wasm32-unknown-unknown` bindings powering the zero-backend browser playground (`web/`) |
 | [`ferroseal-ffi`](crates/ferroseal-ffi) | **Beta** | C-ABI boundary | C-compatible shared/static library (`cdylib` / `staticlib`) for C, C++, Python, and Go callers |
 | [`ferroseal-sfx`](crates/ferroseal-sfx) | **Beta** | Win32 launcher only | Optional self-extracting encrypted archive launcher stub |
 | [`apps/ferroseal-desktop`](apps/ferroseal-desktop) | **Beta** | None in Rust app | Offline Tauri v2 desktop application (Encrypt, Decrypt, Verify, Rotate, Inspect, Quorum, Keys) |
@@ -124,7 +131,29 @@ ferroseal decrypt backup.tar.epkg --output backup.tar
 
 ---
 
-## Development, Testing & Benchmarks
+## Performance & Reproducible Benchmarks
+
+Single-threaded bounded-memory streaming throughput (`SyncEncryptor` / `SyncDecryptor`, 64 KiB chunks, 20 MB in-memory payload, portable release build without `target-cpu=native` on AMD Ryzen 5 7535HS):
+
+| Cipher Suite | Streaming Encrypt | Streaming Decrypt | Peak Buffer Memory |
+| :--- | :---: | :---: | :---: |
+| **`AES-256-GCM`** | **281 MB/s** | **281 MB/s** | Constant ($\le 2 \times$ chunk size) |
+| **`ChaCha20-Poly1305`** | **291 MB/s** | **292 MB/s** | Constant ($\le 2 \times$ chunk size) |
+
+*Multi-core pipelines (`ParallelStreamEncryptor` / `ParallelStreamVerifier`) and native CPU builds (`RUSTFLAGS="-C target-cpu=native"`) scale throughput significantly further across cores.*
+
+Reproduce locally:
+```bash
+# Quick streaming throughput test
+cargo test --release -p ferroseal-core --test throughput_test -- --nocapture
+
+# Full Criterion micro-benchmark suite
+cargo bench -p ferroseal-core
+```
+
+---
+
+## Development & Testing
 
 ```bash
 # Run full workspace test suite
@@ -133,8 +162,8 @@ cargo test --workspace
 # Run clippy across all targets
 cargo clippy --workspace --all-targets
 
-# Run Criterion streaming encryption benchmarks
-cargo bench -p ferroseal-core
+# Verify WebAssembly (wasm32-unknown-unknown) build
+cargo check -p ferroseal-wasm --target wasm32-unknown-unknown
 
 # Build the offline desktop application (requires Tauri v2 platform prerequisites)
 cargo build --release -p ferroseal-desktop
@@ -142,9 +171,9 @@ cargo build --release -p ferroseal-desktop
 
 ---
 
-## Contributing
+## Contributing & Community
 
-Contributions, security reviews, and interoperability test vectors are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+Contributions, security reviews, and interoperability test vectors are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
 
 ## License
 

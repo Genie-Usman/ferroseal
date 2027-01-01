@@ -57,14 +57,24 @@ impl ChunkCompressor {
             return Ok((false, Vec::new()));
         }
 
-        let compressed = zstd::bulk::compress(data, level)
-            .map_err(|e| CoreError::CryptoError(format!("zstd compression failed: {e}")))?;
+        #[cfg(feature = "zstd-compress")]
+        {
+            let compressed = zstd::bulk::compress(data, level)
+                .map_err(|e| CoreError::CryptoError(format!("zstd compression failed: {e}")))?;
 
-        // If compressed data is not smaller than original, keep raw plaintext
-        if compressed.len() >= data.len() {
+            // If compressed data is not smaller than original, keep raw plaintext
+            if compressed.len() >= data.len() {
+                Ok((false, data.to_vec()))
+            } else {
+                Ok((true, compressed))
+            }
+        }
+
+        #[cfg(not(feature = "zstd-compress"))]
+        {
+            let _ = level;
+            // Pure-Rust / wasm32 fallback: store uncompressed chunk frames
             Ok((false, data.to_vec()))
-        } else {
-            Ok((true, compressed))
         }
     }
 }
@@ -94,7 +104,19 @@ impl ChunkDecompressor {
             return Err(CoreError::AuthFailure);
         }
 
-        zstd::bulk::decompress(data, uncompressed_len).map_err(|_| CoreError::AuthFailure)
+        #[cfg(feature = "zstd-compress")]
+        {
+            zstd::bulk::decompress(data, uncompressed_len).map_err(|_| CoreError::AuthFailure)
+        }
+
+        #[cfg(not(feature = "zstd-compress"))]
+        {
+            let _ = data;
+            Err(CoreError::CryptoError(
+                "Zstd decompression is not enabled in this build (missing 'zstd-compress' feature)"
+                    .into(),
+            ))
+        }
     }
 }
 

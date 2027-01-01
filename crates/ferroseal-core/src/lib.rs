@@ -34,12 +34,14 @@ pub use format::{
 pub use hw::HardwareFeatures;
 pub use memory::{PageLockedBuffer, SecretKey, ZeroizingBuffer};
 pub use package::{PackageArchive, PackageBuilder, PackageEntry, PackageManifest};
-pub use stream::{
-    AsyncDecryptor, AsyncEncryptor, ParallelConfig, ParallelStreamEncryptor,
-    ParallelStreamVerifier, SyncDecryptor, SyncEncryptor, SyncVerifier, VerificationReport,
-};
+#[cfg(feature = "async-stream")]
+pub use stream::{AsyncDecryptor, AsyncEncryptor};
+#[cfg(feature = "parallel")]
+pub use stream::{ParallelConfig, ParallelStreamEncryptor, ParallelStreamVerifier};
+pub use stream::{SyncDecryptor, SyncEncryptor, SyncVerifier, VerificationReport};
 
 use std::io::{Read, Write};
+#[cfg(feature = "async-stream")]
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Convenient helper to encrypt a synchronous stream into an `.epkg` container.
@@ -82,6 +84,7 @@ pub fn verify_container_stream<R: Read>(
 ///
 /// # Errors
 /// Returns `CoreError` on I/O or cryptographic failure.
+#[cfg(feature = "async-stream")]
 pub async fn encrypt_stream_async<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -99,6 +102,7 @@ where
 ///
 /// # Errors
 /// Returns `CoreError` on authentication failure or stream tampering.
+#[cfg(feature = "async-stream")]
 pub async fn decrypt_stream_async<R, W>(
     reader: &mut R,
     writer: &mut W,
