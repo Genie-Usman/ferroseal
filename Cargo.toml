@@ -92,7 +92,7 @@ chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 
 # Benchmarking & Testing
-criterion = { version = "0.5", features = ["async_tokio"] }
+criterion = { version = "0.8", features = ["async_tokio"] }
 proptest = "1.6"
 tempfile = "3.17"
 
