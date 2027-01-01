@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -74,7 +75,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            bundles: deb,appimage
+          - os: macos-latest
+            bundles: dmg
+          - os: windows-latest
+            bundles: msi,nsis
     steps:
       - uses: actions/checkout@v4
 
@@ -82,53 +89,62 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf libgtk-3-dev libayatana-appindicator3-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf libgtk-3-dev libayatana-appindicator3-dev libssl-dev squashfs-tools
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install tauri-cli
+      - name: Install cargo-binstall
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli
+          tool: cargo-binstall
 
-      - name: Build Desktop Installers
+      - name: Install tauri-cli v2
+        run: cargo binstall -y tauri-cli --version "^2"
+
+      - name: Build Desktop Installers (${{ matrix.bundles }})
         working-directory: apps/ferroseal-desktop/src-tauri
-        run: cargo tauri build
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: cargo tauri build --bundles ${{ matrix.bundles }}
 
-      - name: Upload Linux installers
+      - name: Stage Linux installers
         if: matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-desktop-linux
-          path: |
-            target/release/bundle/deb/*.deb
-            target/release/bundle/appimage/*.AppImage
-          if-no-files-found: warn
+        shell: bash
+        run: |
+          mkdir -p dist-installers
+          cp target/release/bundle/deb/*.deb dist-installers/
+          cp target/release/bundle/appimage/*.AppImage dist-installers/
+          ls -lh dist-installers/
 
-      - name: Upload macOS installers
+      - name: Stage macOS installers
         if: matrix.os == 'macos-latest'
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-desktop-macos
-          path: |
-            target/release/bundle/dmg/*.dmg
-          if-no-files-found: warn
+        shell: bash
+        run: |
+          mkdir -p dist-installers
+          cp target/release/bundle/dmg/*.dmg dist-installers/
+          ls -lh dist-installers/
 
-      - name: Upload Windows installers
+      - name: Stage Windows installers
         if: matrix.os == 'windows-latest'
-        uses: actions/upload-artifact@v4
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist-installers -Force | Out-Null
+          Copy-Item target/release/bundle/msi/*.msi dist-installers/
+          Copy-Item target/release/bundle/nsis/*.exe dist-installers/
+          Get-ChildItem dist-installers/
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: release-desktop-windows
-          path: |
-            target/release/bundle/msi/*.msi
-            target/release/bundle/nsis/*.exe
-          if-no-files-found: warn
+          name: release-desktop-${{ matrix.os }}
+          path: dist-installers/*
 
   publish:
     name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-cli, build-desktop]
     runs-on: ubuntu-latest
     steps:
@@ -139,7 +155,9 @@ jobs:
 
       - name: Generate SHA-256 checksums
         working-directory: artifacts
-        run: sha256sum * > SHA256SUMS.txt
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
