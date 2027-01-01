@@ -1,0 +1,33 @@
+[package]
+name = "ferroseal-crypto-agility"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "FerroSeal cryptographic agility and hybrid post-quantum key encapsulation (X25519 + ML-KEM-768)"
+keywords = ["ferroseal", "post-quantum", "ml-kem", "kem", "cryptography"]
+categories = ["cryptography"]
+
+[dependencies]
+ferroseal-core = { workspace = true }
+ferroseal-local-kms = { workspace = true }
+ml-kem = { workspace = true }
+x25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

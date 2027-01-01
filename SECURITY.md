@@ -2,7 +2,7 @@
 
 ## Audit Status
 
-> **Important:** FerroSeal (`epkg`) is built on widely vetted Rust cryptography crates (`aes-gcm`, `chacha20poly1305`, `argon2`, `x25519-dalek`, `ml-kem`, `sha2`, `hmac`, `zeroize`, `subtle`), **but the `.epkg` container format and workspace implementation have not yet undergone an independent third-party security audit.**
+> **Important:** FerroSeal is built on widely vetted Rust cryptography crates (`aes-gcm`, `chacha20poly1305`, `argon2`, `x25519-dalek`, `ml-kem`, `sha2`, `hmac`, `zeroize`, `subtle`), **but the `.epkg` container format and workspace implementation have not yet undergone an independent third-party security audit.**
 >
 > Evaluate your risk profile accordingly before using FerroSeal to protect high-value production secrets.
 
@@ -21,14 +21,14 @@
 ### Non-Goals & Out of Scope
 - **Compromised host OS:** FerroSeal cannot defend against rootkits, keyloggers, or privileged memory inspection on an already compromised machine.
 - **Metadata / traffic analysis:** File sizes, exact timestamps (if stored), and recipient slot counts are visible in container metadata.
-- **FIPS 140-3 Certification:** The `epkg_core::fips` module provides **Power-On Self-Tests (RFC 4231 / NIST Known-Answer Tests)** for regression and runtime integrity checks. It does **not** constitute CMVP / FIPS 140-3 laboratory certification.
+- **FIPS 140-3 Certification:** The `ferroseal_core::fips` module provides **Power-On Self-Tests (RFC 4231 / NIST Known-Answer Tests)** for regression and runtime integrity checks. It does **not** constitute CMVP / FIPS 140-3 laboratory certification.
 
 ---
 
 ## Unsafe Code Policy
 
-- Pure cryptographic and CLI crates (`epkg-crypto-agility`, `epkg-cli`, `epkg-fuse`, `epkg-kms-vault`) enforce `#![forbid(unsafe_code)]`.
-- Every remaining `unsafe` block is isolated to OS memory locking (`epkg-core/src/memory/locked.rs`), POSIX UID lookup (`epkg-local-kms/src/policy.rs`), the C-ABI boundary (`epkg-ffi`), or Win32 process launching (`epkg-sfx`), and requires an explicit `// SAFETY:` justification.
+- Pure cryptographic and CLI crates (`ferroseal-crypto-agility`, `ferroseal-cli`, `ferroseal-fuse`, `ferroseal-kms-vault`) enforce `#![forbid(unsafe_code)]`.
+- Every remaining `unsafe` block is isolated to OS memory locking (`ferroseal-core/src/memory/locked.rs`), POSIX UID lookup (`ferroseal-local-kms/src/policy.rs`), the C-ABI boundary (`ferroseal-ffi`), or Win32 process launching (`ferroseal-sfx`), and requires an explicit `// SAFETY:` justification.
 
 ---
 

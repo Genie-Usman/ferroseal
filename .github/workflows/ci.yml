@@ -37,13 +37,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (Core Crates)
-        run: cargo clippy --workspace --exclude epkg-desktop --all-targets
+        run: cargo clippy --workspace --exclude ferroseal-desktop --all-targets
 
       - name: Run Unit & Integration Tests
-        run: cargo test --workspace --exclude epkg-desktop
+        run: cargo test --workspace --exclude ferroseal-desktop
 
       - name: Run Doc Tests
-        run: cargo test --doc --workspace --exclude epkg-desktop
+        run: cargo test --doc --workspace --exclude ferroseal-desktop
 
   desktop-check:
     name: Desktop App Check (${{ matrix.os }})
@@ -66,8 +66,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check epkg-desktop compiles
-        run: cargo check -p epkg-desktop
+      - name: Check ferroseal-desktop compiles
+        run: cargo check -p ferroseal-desktop
 
   security-audit:
     name: Security Audit & License Check

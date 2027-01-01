@@ -1,0 +1,33 @@
+[package]
+name = "ferroseal-sfx"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FerroSeal self-decrypting executable (SFX) launcher stub for .epkg containers"
+
+[dependencies]
+ferroseal-core = { workspace = true }
+ferroseal-local-kms = { workspace = true }
+rpassword = "7.3"
+indicatif = { workspace = true }
+tempfile = { workspace = true }
+colored = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_UI_Shell",
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_System_JobObjects",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[lints]
+workspace = true

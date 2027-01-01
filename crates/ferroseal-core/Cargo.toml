@@ -1,0 +1,50 @@
+[package]
+name = "ferroseal-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "FerroSeal core streaming AEAD encryption engine and .epkg container format implementation"
+keywords = ["ferroseal", "encryption", "aead", "cryptography", "streaming"]
+categories = ["cryptography", "encoding"]
+
+[dependencies]
+prost = { workspace = true }
+bytes = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
+aes-gcm = { workspace = true }
+chacha20poly1305 = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+crossbeam-channel = { workspace = true }
+zstd = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_Foundation"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[[bench]]
+name = "streaming_benchmark"
+harness = false
+
+[lints]
+workspace = true

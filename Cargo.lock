@@ -1370,190 +1370,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "epkg-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "assert_cmd",
- "clap",
- "colored",
- "epkg-core",
- "epkg-crypto-agility",
- "epkg-local-kms",
- "hex",
- "indicatif",
- "predicates",
- "rand 0.8.8",
- "rayon",
- "rpassword",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "walkdir",
- "winres",
- "zeroize",
-]
-
-[[package]]
-name = "epkg-core"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "bytes",
- "chacha20poly1305",
- "criterion",
- "crossbeam-channel",
- "hex",
- "hmac",
- "libc",
- "proptest",
- "prost",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "thiserror 2.0.30",
- "tokio",
- "tracing",
- "windows-sys 0.59.0",
- "zeroize",
- "zstd",
-]
-
-[[package]]
-name = "epkg-crypto-agility"
-version = "0.1.0"
-dependencies = [
- "epkg-core",
- "epkg-local-kms",
- "hex",
- "hmac",
- "ml-kem",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.30",
- "tracing",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "epkg-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "epkg-core",
- "epkg-crypto-agility",
- "epkg-local-kms",
- "hex",
- "rand 0.8.8",
- "rfd 0.16.1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-fs",
- "tempfile",
- "thiserror 2.0.30",
- "tokio",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "epkg-ffi"
-version = "0.1.0"
-dependencies = [
- "epkg-core",
- "epkg-local-kms",
- "serde_json",
- "tempfile",
- "thiserror 2.0.30",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "epkg-fuse"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "epkg-core",
- "tempfile",
- "thiserror 2.0.30",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "epkg-kms-vault"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "epkg-core",
- "epkg-local-kms",
- "hex",
- "reqwest 0.12.28",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.30",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "epkg-local-kms"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "chrono",
- "epkg-core",
- "hex",
- "hmac",
- "keyring",
- "libc",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.30",
- "tracing",
- "windows-sys 0.59.0",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "epkg-sfx"
-version = "0.1.0"
-dependencies = [
- "colored",
- "epkg-core",
- "epkg-local-kms",
- "indicatif",
- "rpassword",
- "tempfile",
- "windows-sys 0.59.0",
- "winres",
- "zeroize",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1613,6 +1429,190 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "ferroseal-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "clap",
+ "colored",
+ "ferroseal-core",
+ "ferroseal-crypto-agility",
+ "ferroseal-local-kms",
+ "hex",
+ "indicatif",
+ "predicates",
+ "rand 0.8.8",
+ "rayon",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
+ "winres",
+ "zeroize",
+]
+
+[[package]]
+name = "ferroseal-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "bytes",
+ "chacha20poly1305",
+ "criterion",
+ "crossbeam-channel",
+ "hex",
+ "hmac",
+ "libc",
+ "proptest",
+ "prost",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.30",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
+name = "ferroseal-crypto-agility"
+version = "0.1.0"
+dependencies = [
+ "ferroseal-core",
+ "ferroseal-local-kms",
+ "hex",
+ "hmac",
+ "ml-kem",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.30",
+ "tracing",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "ferroseal-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "ferroseal-core",
+ "ferroseal-crypto-agility",
+ "ferroseal-local-kms",
+ "hex",
+ "rand 0.8.8",
+ "rfd 0.16.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-fs",
+ "tempfile",
+ "thiserror 2.0.30",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "ferroseal-ffi"
+version = "0.1.0"
+dependencies = [
+ "ferroseal-core",
+ "ferroseal-local-kms",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.30",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "ferroseal-fuse"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ferroseal-core",
+ "tempfile",
+ "thiserror 2.0.30",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "ferroseal-kms-vault"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ferroseal-core",
+ "ferroseal-local-kms",
+ "hex",
+ "reqwest 0.12.28",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.30",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "ferroseal-local-kms"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "chrono",
+ "ferroseal-core",
+ "hex",
+ "hmac",
+ "keyring",
+ "libc",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.30",
+ "tracing",
+ "windows-sys 0.59.0",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "ferroseal-sfx"
+version = "0.1.0"
+dependencies = [
+ "colored",
+ "ferroseal-core",
+ "ferroseal-local-kms",
+ "indicatif",
+ "rpassword",
+ "tempfile",
+ "windows-sys 0.59.0",
+ "winres",
+ "zeroize",
 ]
 
 [[package]]

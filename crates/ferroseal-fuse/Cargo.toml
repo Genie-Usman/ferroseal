@@ -1,0 +1,22 @@
+[package]
+name = "ferroseal-fuse"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FerroSeal virtual filesystem and seekable random-access decryption reader for .epkg containers"
+
+[dependencies]
+ferroseal-core = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,45 @@
+[package]
+name = "ferroseal-local-kms"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "FerroSeal offline key derivation, multi-recipient envelopes, header rotation, and Shamir quorum KMS"
+keywords = ["ferroseal", "kms", "argon2", "shamir", "cryptography"]
+categories = ["cryptography", "authentication"]
+
+[dependencies]
+ferroseal-core = { workspace = true }
+argon2 = { workspace = true }
+keyring = { workspace = true }
+zeroize = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+hex = { workspace = true }
+x25519-dalek = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

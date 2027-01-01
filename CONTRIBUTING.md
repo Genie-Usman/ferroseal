@@ -1,6 +1,6 @@
 # Contributing to FerroSeal
 
-Thank you for considering contributing to FerroSeal (`epkg`). Security-critical Rust projects depend on clear, conservative, well-tested changes.
+Thank you for considering contributing to FerroSeal. Security-critical Rust projects depend on clear, conservative, well-tested changes.
 
 ## Local Development Setup
 
@@ -26,10 +26,10 @@ cargo test --doc --workspace
 
 ```bash
 # Criterion benchmarks
-cargo bench -p epkg-core
+cargo bench -p ferroseal-core
 
 # Fuzzing (requires nightly + cargo-fuzz)
-cd crates/epkg-core/fuzz
+cd crates/ferroseal-core/fuzz
 cargo +nightly fuzz run fuzz_container_parser
 ```
 

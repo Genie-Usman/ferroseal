@@ -1,0 +1,47 @@
+[package]
+name = "ferroseal-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "FerroSeal post-quantum streaming file and archive encryption CLI (.epkg)"
+keywords = ["ferroseal", "cli", "encryption", "post-quantum", "cryptography"]
+categories = ["command-line-utilities", "cryptography"]
+
+[[bin]]
+name = "ferroseal"
+path = "src/main.rs"
+
+[dependencies]
+ferroseal-core = { workspace = true }
+ferroseal-local-kms = { workspace = true }
+ferroseal-crypto-agility = { workspace = true }
+zeroize = { workspace = true }
+clap = { workspace = true }
+indicatif = { workspace = true }
+colored = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+rpassword = "7.3"
+walkdir = "2.5"
+rayon = { workspace = true }
+rand = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+assert_cmd = "2.0"
+predicates = "3.1"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[lints]
+workspace = true

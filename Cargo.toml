@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/epkg-core",
-    "crates/epkg-local-kms",
-    "crates/epkg-crypto-agility",
-    "crates/epkg-cli",
-    "crates/epkg-ffi",
-    "crates/epkg-sfx",
-    "crates/epkg-fuse",
-    "crates/epkg-kms-vault",
-    "apps/epkg-desktop/src-tauri",
+    "crates/ferroseal-core",
+    "crates/ferroseal-local-kms",
+    "crates/ferroseal-crypto-agility",
+    "crates/ferroseal-cli",
+    "crates/ferroseal-ffi",
+    "crates/ferroseal-sfx",
+    "crates/ferroseal-fuse",
+    "crates/ferroseal-kms-vault",
+    "apps/ferroseal-desktop/src-tauri",
 ]
 
 [workspace.package]
@@ -25,9 +25,9 @@ undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 # Workspace Crates
-epkg-core = { path = "crates/epkg-core", version = "0.1.0" }
-epkg-local-kms = { path = "crates/epkg-local-kms", version = "0.1.0" }
-epkg-crypto-agility = { path = "crates/epkg-crypto-agility", version = "0.1.0" }
+ferroseal-core = { path = "crates/ferroseal-core", version = "0.1.0" }
+ferroseal-local-kms = { path = "crates/ferroseal-local-kms", version = "0.1.0" }
+ferroseal-crypto-agility = { path = "crates/ferroseal-crypto-agility", version = "0.1.0" }
 
 # Tauri Desktop Framework
 tauri-build = { version = "2.1", features = [] }

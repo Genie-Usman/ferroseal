@@ -1,6 +1,6 @@
 # `.epkg` Container Format Specification (v3)
 
-This document specifies the binary wire format (`EPKG_VERSION = 3`) and cryptographic constructions implemented by `epkg-core`, `epkg-local-kms`, and `epkg-crypto-agility`.
+This document specifies the binary wire format (`EPKG_VERSION = 3`) and cryptographic constructions implemented by `ferroseal-core`, `ferroseal-local-kms`, and `ferroseal-crypto-agility`.
 
 ---
 
@@ -59,7 +59,7 @@ The canonical Protocol Buffers header definition lives in [`proto/epkg_header.pr
    - **X25519 Slot (`SlotType::X25519`):** Ephemeral X25519 keypair + recipient static public key -> HKDF-SHA256 (`salt = eph_pk || recipient_pk`, `info = "epkg-x25519-slot-kek-v1"`) -> AES-256-GCM wraps DEK (`AAD = "epkg-slot-x25519-v3"`).
    - **Hybrid PQC Slot (`SlotType::HybridPqc`):** Ephemeral X25519 + `ML-KEM-768` encapsulation -> `HKDF-SHA256(salt = eph_x25519_pk || ml_kem_ct, IKM = SS_x25519 || SS_mlkem, info = "epkg-hybrid-pqc-kem-v1")` -> AES-256-GCM wraps DEK (`AAD = "epkg-hybrid-dek-wrap-v3"`).
    - **Quorum Slot (`QuorumRecoverySlot`):** DEK wrapped by a 32-byte Master Recovery Key split into `M-of-N` Shamir shares over `GF(256)` with a SHA-256 commitment hash.
-3. **Header-Only Key Rotation (`epkg rotate`):** Unwraps the existing DEK with an authorized credential, re-wraps the *same* DEK under the new credential, recomputes the Header-MAC, and copies the ciphertext chunk stream untouched without re-encrypting payload chunks. Because per-chunk nonces and AAD depend only on `file_id`, `base_iv`, `version`, and `chunk_index`, payload ciphertext requires zero re-encryption.
+3. **Header-Only Key Rotation (`ferroseal rotate`):** Unwraps the existing DEK with an authorized credential, re-wraps the *same* DEK under the new credential, recomputes the Header-MAC, and copies the ciphertext chunk stream untouched without re-encrypting payload chunks. Because per-chunk nonces and AAD depend only on `file_id`, `base_iv`, `version`, and `chunk_index`, payload ciphertext requires zero re-encryption.
 
 ---
 
@@ -81,10 +81,10 @@ To prevent nonce reuse, cross-file chunk splicing, chunk reordering, chunk dupli
 
 ---
 
-## 5. Self-Extracting Archive Trailer (`epkg-sfx`)
+## 5. Self-Extracting Archive Trailer (`ferroseal-sfx`)
 
 When packed as a standalone self-extracting binary:
-- The standard `.epkg` container is appended directly after the compiled `epkg-sfx` stub binary.
+- The standard `.epkg` container is appended directly after the compiled `ferroseal-sfx` stub binary.
 - A fixed 64-byte trailer (`SFX_TRAILER_LEN = 64`) containing `payload_offset (u64 LE)`, `payload_len (u64 LE)`, masked original filename (40B), and trailer magic `"EPKGSFX\0"` (8B) is written at EOF.
-- On launch, `epkg-sfx` validates `payload_offset + payload_len <= executable_size` before allocating or reading the container, preventing out-of-bounds reads or OOM allocation from malformed trailers.
+- On launch, `ferroseal-sfx` validates `payload_offset + payload_len <= executable_size` before allocating or reading the container, preventing out-of-bounds reads or OOM allocation from malformed trailers.
 
