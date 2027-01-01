@@ -4,7 +4,7 @@
 
 **Post-Quantum Streaming Encrypted Container Engine, CLI, C-ABI & Offline Desktop Suite in Rust**
 
-[![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.83%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](#license)
 [![CI](https://github.com/Genie-Usman/ferroseal/actions/workflows/ci.yml/badge.svg)](https://github.com/Genie-Usman/ferroseal/actions/workflows/ci.yml)
 [![Post-Quantum](https://img.shields.io/badge/KEM-X25519%20%2B%20ML--KEM--768-10b981.svg)](docs/SPEC.md)
@@ -48,7 +48,7 @@ It bridges the gap between simple single-file encryptors (like `age`) and legacy
 ## Quickstart
 
 ### Prerequisites
-- Rust toolchain **1.80+** (`rustup` / `cargo`)
+- Rust toolchain **1.83+** (`rustup` / `cargo`)
 
 ### Build the CLI
 ```bash

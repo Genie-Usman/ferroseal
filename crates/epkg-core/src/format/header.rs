@@ -527,6 +527,7 @@ impl ContainerHeader {
 
 /// Obfuscate/encrypt the 40-byte SFX trailer filename field using a key derived from the container salt.
 /// This prevents plaintext leakage of original executable filenames in binary string scans.
+#[must_use]
 pub fn mask_sfx_filename(filename: &str, salt: &[u8; 16]) -> [u8; 40] {
     use sha2::{Digest, Sha256};
     let mut out = [0u8; 40];
@@ -552,6 +553,7 @@ pub fn mask_sfx_filename(filename: &str, salt: &[u8; 16]) -> [u8; 40] {
 
 /// De-obfuscate/decrypt the 40-byte SFX trailer filename field using the container salt.
 /// Gracefully falls back to plain ASCII for backward compatibility with legacy unmasked trailers.
+#[must_use]
 pub fn unmask_sfx_filename(masked: &[u8; 40], salt: &[u8; 16]) -> String {
     use sha2::{Digest, Sha256};
     let mut key = [0u8; 40];
@@ -606,21 +608,21 @@ pub fn find_sfx_trailer<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option
         return None;
     }
     // 1. Fast path: check exact end of file
-    if reader
-        .seek(SeekFrom::End(-(SFX_TRAILER_LEN as i64)))
-        .is_ok()
-    {
-        let mut trailer = [0u8; 64];
-        if reader.read_exact(&mut trailer).is_ok() && &trailer[56..64] == SFX_MAGIC {
-            let offset = file_len - SFX_TRAILER_LEN;
-            return Some((offset, trailer));
+    let trailer_seek = i64::try_from(SFX_TRAILER_LEN).ok().map(|n| -n);
+    if let Some(neg_len) = trailer_seek {
+        if reader.seek(SeekFrom::End(neg_len)).is_ok() {
+            let mut trailer = [0u8; 64];
+            if reader.read_exact(&mut trailer).is_ok() && &trailer[56..64] == SFX_MAGIC {
+                let offset = file_len - SFX_TRAILER_LEN;
+                return Some((offset, trailer));
+            }
         }
     }
     // 2. Scan backwards (up to 1MB from the end) to locate SFX_MAGIC
     let scan_window = file_len.min(1024 * 1024);
     let start_offset = file_len - scan_window;
     if reader.seek(SeekFrom::Start(start_offset)).is_ok() {
-        let mut buffer = vec![0u8; scan_window as usize];
+        let mut buffer = vec![0u8; usize::try_from(scan_window).unwrap_or(0)];
         if reader.read_exact(&mut buffer).is_ok() {
             let mut i = buffer.len().saturating_sub(8);
             while i >= 56 {
@@ -628,8 +630,14 @@ pub fn find_sfx_trailer<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option
                     let trailer_start = i - 56;
                     let mut trailer = [0u8; 64];
                     trailer.copy_from_slice(&buffer[trailer_start..trailer_start + 64]);
-                    let payload_offset = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
-                    let payload_len = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
+                    let Ok(offset_bytes) = <[u8; 8]>::try_from(&trailer[0..8]) else {
+                        break;
+                    };
+                    let Ok(len_bytes) = <[u8; 8]>::try_from(&trailer[8..16]) else {
+                        break;
+                    };
+                    let payload_offset = u64::from_le_bytes(offset_bytes);
+                    let payload_len = u64::from_le_bytes(len_bytes);
                     let calculated_trailer_pos = payload_offset.saturating_add(payload_len);
                     let actual_trailer_pos = start_offset + trailer_start as u64;
                     if calculated_trailer_pos == actual_trailer_pos

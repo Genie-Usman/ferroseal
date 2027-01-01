@@ -344,14 +344,16 @@ fn main() {
 }
 
 #[cfg(windows)]
-pub struct JobObjectGuard {
+struct JobObjectGuard {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
 #[cfg(windows)]
 impl JobObjectGuard {
-    pub fn new() -> Option<Self> {
+    fn new() -> Option<Self> {
         use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: Win32 `CreateJobObjectW` accepts null security attributes and name pointers,
+        // and `SetInformationJobObject` receives a valid pointer and byte size to our zero-initialized struct.
         unsafe {
             let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if handle.is_null() || (handle as usize) == 0 {
@@ -373,8 +375,10 @@ impl JobObjectGuard {
         }
     }
 
-    pub fn assign_process(&self, process_handle: windows_sys::Win32::Foundation::HANDLE) {
+    fn assign_process(&self, process_handle: windows_sys::Win32::Foundation::HANDLE) {
         if !self.handle.is_null() && !process_handle.is_null() && (process_handle as usize) != 0 {
+            // SAFETY: Both `self.handle` (owned Job Object) and `process_handle` (spawned child process)
+            // have been checked non-null and are valid Win32 handles for the duration of this call.
             unsafe {
                 windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
                     self.handle,
@@ -389,6 +393,7 @@ impl JobObjectGuard {
 impl Drop for JobObjectGuard {
     fn drop(&mut self) {
         if !self.handle.is_null() && (self.handle as usize) != 0 {
+            // SAFETY: `self.handle` is an owned non-null Win32 Job Object handle closed exactly once on drop.
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(self.handle);
             }
@@ -453,6 +458,7 @@ fn execute_target_process(
             .chain(Some(0))
             .collect();
 
+        // SAFETY: `SHELLEXECUTEINFOW` is a C-compatible POD Win32 struct where all-zeroes is valid.
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -464,6 +470,8 @@ fn execute_target_process(
         }
         info.nShow = 1; // SW_SHOWNORMAL
 
+        // SAFETY: All wide-string buffers (`verb`, `file`, `dir`, `params`) are NUL-terminated
+        // and outlive the `ShellExecuteExW` call; `info.cbSize` is initialized accurately.
         let success = unsafe { ShellExecuteExW(&mut info) };
         if success == FALSE {
             return Err(std::io::Error::last_os_error());
@@ -473,6 +481,8 @@ fn execute_target_process(
             if let Some(guard) = job_guard {
                 guard.assign_process(info.hProcess);
             }
+            // SAFETY: `info.hProcess` is a valid non-null process handle returned by `ShellExecuteExW`
+            // with `SEE_MASK_NOCLOSEPROCESS`, so waiting, reading its exit code, and closing it once is safe.
             unsafe {
                 WaitForSingleObject(info.hProcess, INFINITE);
                 let mut code: u32 = 0;

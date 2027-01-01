@@ -15,7 +15,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.83"
 authors = ["FerroSeal Contributors"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Genie-Usman/ferroseal"
@@ -27,7 +27,6 @@ undocumented_unsafe_blocks = "warn"
 # Workspace Crates
 epkg-core = { path = "crates/epkg-core", version = "0.1.0" }
 epkg-local-kms = { path = "crates/epkg-local-kms", version = "0.1.0" }
-epkg-crypto-agility = { path = "crates/epkg-crypto-agility", version = "0.1.0" }
 
 # Tauri Desktop Framework
 tauri-build = { version = "2.1", features = [] }

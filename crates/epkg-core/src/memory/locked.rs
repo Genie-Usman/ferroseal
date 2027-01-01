@@ -12,8 +12,9 @@ pub struct PageLockedBuffer {
     is_locked: bool,
 }
 
-// Safety: The allocated buffer is self-contained and safe to send across threads.
+// SAFETY: `PageLockedBuffer` owns an OS page-lock guard without exposing mutable aliasing across threads.
 unsafe impl Send for PageLockedBuffer {}
+// SAFETY: Shared references only read immutable metadata (`len`, `is_locked`); unlocking occurs exclusively in `Drop`.
 unsafe impl Sync for PageLockedBuffer {}
 
 impl PageLockedBuffer {
