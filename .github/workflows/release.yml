@@ -34,7 +34,7 @@ jobs:
             bin_name: ferroseal.exe
             archive_ext: zip
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -87,7 +87,7 @@ jobs:
           - os: windows-latest
             bundles: msi,nsis
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux Tauri dependencies
         if: matrix.os == 'ubuntu-latest'
