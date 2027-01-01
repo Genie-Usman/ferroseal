@@ -29,7 +29,7 @@ pub struct EncryptRequest {
     #[serde(default)]
     pub is_sfx: bool,
     #[serde(default)]
-    pub sfx_inno: bool,
+    pub sfx_gui: bool,
     #[serde(default)]
     pub app_icon_path: Option<String>,
 }

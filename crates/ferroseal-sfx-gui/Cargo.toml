@@ -1,0 +1,28 @@
+[package]
+name = "ferroseal-sfx-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version = "1.95"
+license.workspace = true
+repository.workspace = true
+description = "FerroSeal native Slint GUI self-decrypting executable (SFX) launcher stub for .epkg containers"
+
+[[bin]]
+name = "ferroseal-sfx-gui"
+path = "src/main.rs"
+
+[dependencies]
+ferroseal-core = { workspace = true, default-features = true }
+ferroseal-sfx = { path = "../ferroseal-sfx" }
+slint = { version = "1.19", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software", "image-default-formats"] }
+zeroize = { workspace = true }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[lints]
+workspace = true

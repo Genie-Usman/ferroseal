@@ -75,8 +75,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build ferroseal-sfx stub for Desktop SFX test
-        run: cargo build -p ferroseal-sfx
+      - name: Build ferroseal-sfx and ferroseal-sfx-gui stubs for Desktop SFX tests
+        run: cargo build -p ferroseal-sfx -p ferroseal-sfx-gui
 
       - name: Test ferroseal-desktop (ACL, Commands, UI Assets)
         run: cargo test -p ferroseal-desktop

@@ -11,6 +11,7 @@ description = "FerroSeal self-decrypting executable (SFX) launcher stub for .epk
 [dependencies]
 ferroseal-core = { workspace = true, default-features = true }
 ferroseal-local-kms = { workspace = true, default-features = true }
+ferroseal-crypto-agility = { workspace = true, default-features = true }
 rpassword = "7.3"
 indicatif = { workspace = true }
 tempfile = { workspace = true }

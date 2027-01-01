@@ -81,10 +81,10 @@ To prevent nonce reuse, cross-file chunk splicing, chunk reordering, chunk dupli
 
 ---
 
-## 5. Self-Extracting Archive Trailer (`ferroseal-sfx`)
+## 5. Self-Extracting Archive Trailer (`ferroseal-sfx` & `ferroseal-sfx-gui`)
 
-When packed as a standalone self-extracting binary:
-- The standard `.epkg` container is appended directly after the compiled `ferroseal-sfx` stub binary.
+When packed as a standalone self-extracting binary (`ferroseal pack` for terminal stub, or `ferroseal pack --gui` for the native Slint GUI stub):
+- The standard `.epkg` container is appended directly after the compiled `ferroseal-sfx` or `ferroseal-sfx-gui` stub binary (no external installer compiler required).
 - A fixed 64-byte trailer (`SFX_TRAILER_LEN = 64`) containing `payload_offset (u64 LE)`, `payload_len (u64 LE)`, masked original filename (40B), and trailer magic `"EPKGSFX\0"` (8B) is written at EOF.
-- On launch, `ferroseal-sfx` validates `payload_offset + payload_len <= executable_size` before allocating or reading the container, preventing out-of-bounds reads or OOM allocation from malformed trailers.
+- On launch, the shared `ferroseal-sfx` runtime validates `payload_offset + payload_len <= executable_size` before allocating or reading the container, preventing out-of-bounds reads or OOM allocation from malformed trailers, streams authenticated decryption into an isolated ephemeral sandbox, and zero-shreds the temporary file on exit.
 

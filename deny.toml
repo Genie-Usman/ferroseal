@@ -24,6 +24,10 @@ allow = [
     "CC0-1.0",
     "BSL-1.0",
     "CDLA-Permissive-2.0",
+    # Used exclusively by the optional Slint GUI SFX launcher stub (ferroseal-sfx-gui);
+    # all core FerroSeal libraries, CLI, WASM, and Desktop crates remain MIT OR Apache-2.0.
+    "GPL-3.0-only",
+    "LicenseRef-Slint-Royalty-free-2.0",
 ]
 confidence-threshold = 0.8
 

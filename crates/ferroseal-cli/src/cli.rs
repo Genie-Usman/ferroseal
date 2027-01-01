@@ -418,9 +418,9 @@ pub struct PackArgs {
     #[arg(long = "tag", action = clap::ArgAction::Append)]
     pub tags: Vec<String>,
 
-    /// Wrap the package inside an Inno Setup standalone executable stub (requires Inno Setup)
-    #[arg(long = "inno")]
-    pub inno: bool,
+    /// Wrap the payload with the native Slint GUI unlock stub (`ferroseal-sfx-gui`) instead of the terminal stub
+    #[arg(long = "gui", alias = "slint")]
+    pub gui: bool,
 }
 
 #[derive(Args, Debug)]

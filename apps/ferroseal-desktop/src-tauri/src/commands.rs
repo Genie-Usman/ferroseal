@@ -209,543 +209,13 @@ pub fn execute_encryption_core(
     };
     header.set_compression(compression, req.compress_level);
 
-    // 4. Inno Setup Wrapper Packaging if requested
-    if req.is_sfx && req.sfx_inno {
-        // Inno Setup applies outer LZMA solid compression; disable inner payload compression to avoid double-compressing.
-        header.set_compression(CompressionAlgorithm::None, 0);
-        header.chunk_size = 65536;
-
-        let iscc_path = find_iscc_compiler_desktop().ok_or_else(|| {
-            "Inno Setup Compiler (ISCC.exe) not found on system. Install it with 'winget install JRSoftware.InnoSetup' or select Native Rust SFX.".to_string()
-        })?;
-
-        let temp_dir = tempfile::Builder::new()
-            .prefix("epkg_desktop_inno_")
-            .tempdir()
-            .map_err(|e| format!("Failed to create temporary build directory: {e}"))?;
-
-        let temp_epkg_path = temp_dir.path().join("payload.epkg");
-        let in_file =
-            File::open(&in_path).map_err(|e| format!("Failed to open input file: {e}"))?;
-        let temp_out_file = File::create(&temp_epkg_path)
-            .map_err(|e| format!("Failed to create temp container file: {e}"))?;
-
-        let chunk_sz = header.chunk_size as usize;
-        let mut reader = ProgressCancelReader::new(
-            BufReader::with_capacity(chunk_sz, in_file),
-            job_id.to_string(),
-            in_len,
-            Arc::clone(cancel_flag),
-            progress_cb,
-            "encrypting",
-        );
-        let mut writer = BufWriter::with_capacity(chunk_sz + 16, temp_out_file);
-
-        let parallel_cfg = req.threads.map(|t| ParallelConfig {
-            num_workers: t,
-            channel_capacity: t * 2,
-        });
-
-        let enc_res = if req.threads == Some(1) {
-            SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header)
-        } else {
-            ParallelStreamEncryptor::encrypt(
-                &mut reader,
-                &mut writer,
-                &dek,
-                &mut header,
-                parallel_cfg,
-            )
-        };
-        enc_res.map_err(|e| format!("Encryption streaming failed: {e}"))?;
-        use std::io::Write;
-        writer.flush().map_err(|e| format!("Flush failed: {e}"))?;
-        drop(writer);
-
-        let app_name = in_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let target_filename = in_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let raw_out_dir = out_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from("."));
-        let out_dir_str = raw_out_dir.display().to_string();
-        let out_dir = out_dir_str.strip_prefix(r"\\?\").unwrap_or(&out_dir_str);
-        let out_filename = out_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-
-        let candidates = [
-            PathBuf::from("target/release/ferroseal.exe"),
-            PathBuf::from("../../target/release/ferroseal.exe"),
-            PathBuf::from("ferroseal.exe"),
-        ];
-        let mut epkg_cli_exe = PathBuf::from("target/release/ferroseal.exe");
-        for c in &candidates {
-            if c.exists() {
-                epkg_cli_exe = c.clone();
-                break;
-            }
-        }
-        if !epkg_cli_exe.exists() {
-            if let Ok(cur) = std::env::current_exe() {
-                if let Some(parent) = cur.parent() {
-                    let cand = parent.join("ferroseal.exe");
-                    if cand.exists() {
-                        epkg_cli_exe = cand;
-                    } else if let Some(grandparent) = parent.parent() {
-                        let cand2 = grandparent.join("release").join("ferroseal.exe");
-                        if cand2.exists() {
-                            epkg_cli_exe = cand2;
-                        }
-                    }
-                }
-            }
-        }
-
-        let epkg_cli_canonical = epkg_cli_exe.canonicalize().unwrap_or(epkg_cli_exe);
-        let epkg_cli_str = epkg_cli_canonical.display().to_string();
-        let epkg_cli = epkg_cli_str.strip_prefix(r"\\?\").unwrap_or(&epkg_cli_str);
-
-        let epkg_payload_str = temp_epkg_path.display().to_string();
-        let epkg_payload = epkg_payload_str
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&epkg_payload_str);
-
-        // Resolve Application Icon:
-        // 1. User provided an explicit custom icon (.ico)
-        // 2. If not provided, try to extract from the input .exe if it has one
-        let mut resolved_icon_path: Option<PathBuf> = None;
-        if let Some(ref ico_str) = req.app_icon_path {
-            let p = PathBuf::from(ico_str);
-            if p.exists() && p.is_file() {
-                resolved_icon_path = Some(p);
-            }
-        }
-
-        if resolved_icon_path.is_none() {
-            let sibling_ico = in_path.with_extension("ico");
-            if sibling_ico.exists() && sibling_ico.is_file() {
-                resolved_icon_path = Some(sibling_ico);
-            } else {
-                let extracted_ico = temp_dir.path().join("app.ico");
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    let ps_script_path = temp_dir.path().join("extract_pe_icon.ps1");
-                    let script_content = r#"param(
-    [Parameter(Mandatory=$true)][string]$exePath,
-    [Parameter(Mandatory=$true)][string]$outIcoPath
-)
-
-Add-Type -TypeDefinition @"
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-
-public class PeIconExtractor {
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool FreeLibrary(IntPtr hModule);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr FindResource(IntPtr hModule, IntPtr lpName, IntPtr lpType);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr LockResource(IntPtr hResData);
-
-    public delegate bool EnumResNameProc(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, IntPtr lParam);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool EnumResourceNames(IntPtr hModule, IntPtr lpszType, EnumResNameProc lpEnumFunc, IntPtr lParam);
-
-    public const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
-    public const uint LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020;
-    public static readonly IntPtr RT_ICON = (IntPtr)3;
-    public static readonly IntPtr RT_GROUP_ICON = (IntPtr)14;
-}
-"@
-
-$h = [PeIconExtractor]::LoadLibraryEx($exePath, [IntPtr]::Zero, 0x22)
-if ($h -eq [IntPtr]::Zero) { exit 1 }
-
-$groupNames = [System.Collections.Generic.List[IntPtr]]::new()
-[PeIconExtractor]::EnumResourceNames($h, [PeIconExtractor]::RT_GROUP_ICON, {
-    param($hMod, $type, $name, $param)
-    $groupNames.Add($name)
-    return $true
-}, [IntPtr]::Zero)
-
-if ($groupNames.Count -eq 0) {
-    [PeIconExtractor]::FreeLibrary($h)
-    exit 1
-}
-
-$g = $groupNames[0]
-$hRes = [PeIconExtractor]::FindResource($h, $g, [PeIconExtractor]::RT_GROUP_ICON)
-$size = [PeIconExtractor]::SizeofResource($h, $hRes)
-$hData = [PeIconExtractor]::LoadResource($h, $hRes)
-$ptr = [PeIconExtractor]::LockResource($hData)
-
-$bytes = [byte[]]::new($size)
-[System.Runtime.InteropServices.Marshal]::Copy($ptr, $bytes, 0, $size)
-
-$idCount = [BitConverter]::ToUInt16($bytes, 4)
-if ($idCount -eq 0) {
-    [PeIconExtractor]::FreeLibrary($h)
-    exit 1
-}
-
-$icoHeaderSize = 6 + ($idCount * 16)
-$icoStream = [System.IO.MemoryStream]::new()
-$icoWriter = [System.IO.BinaryWriter]::new($icoStream)
-
-$icoWriter.Write([UInt16]0)
-$icoWriter.Write([UInt16]1)
-$icoWriter.Write([UInt16]$idCount)
-
-$images = [System.Collections.Generic.List[byte[]]]::new()
-for ($i = 0; $i -lt $idCount; $i++) {
-    $entryOffset = 6 + ($i * 14)
-    $nID = [BitConverter]::ToUInt16($bytes, $entryOffset + 12)
-    $hIconRes = [PeIconExtractor]::FindResource($h, [IntPtr]$nID, [PeIconExtractor]::RT_ICON)
-    $iconSize = [PeIconExtractor]::SizeofResource($h, $hIconRes)
-    $hIconData = [PeIconExtractor]::LoadResource($h, $hIconRes)
-    $iconPtr = [PeIconExtractor]::LockResource($hIconData)
-    $imgBytes = [byte[]]::new($iconSize)
-    [System.Runtime.InteropServices.Marshal]::Copy($iconPtr, $imgBytes, 0, $iconSize)
-    $images.Add($imgBytes)
-}
-
-$currentOffset = $icoHeaderSize
-for ($i = 0; $i -lt $idCount; $i++) {
-    $entryOffset = 6 + ($i * 14)
-    $icoWriter.Write($bytes, $entryOffset, 12)
-    $icoWriter.Write([UInt32]$currentOffset)
-    $currentOffset += $images[$i].Length
-}
-
-for ($i = 0; $i -lt $idCount; $i++) {
-    $icoWriter.Write($images[$i])
-}
-
-[System.IO.File]::WriteAllBytes($outIcoPath, $icoStream.ToArray())
-[PeIconExtractor]::FreeLibrary($h)
-exit 0
-"#;
-                    if std::fs::write(&ps_script_path, script_content).is_ok() {
-                        let _ = std::process::Command::new("powershell")
-                            .args([
-                                "-NoProfile",
-                                "-NonInteractive",
-                                "-ExecutionPolicy",
-                                "Bypass",
-                                "-File",
-                                &ps_script_path.display().to_string(),
-                                "-exePath",
-                                &in_path.display().to_string(),
-                                "-outIcoPath",
-                                &extracted_ico.display().to_string(),
-                            ])
-                            .creation_flags(0x08000000)
-                            .output();
-                        if extracted_ico.exists() {
-                            if let Ok(meta) = std::fs::metadata(&extracted_ico) {
-                                if meta.len() > 1000 {
-                                    resolved_icon_path = Some(extracted_ico);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let setup_icon_line = if let Some(ref ico) = resolved_icon_path {
-            let ico_str = ico.display().to_string();
-            let clean_ico = ico_str
-                .strip_prefix(r"\\?\")
-                .unwrap_or(&ico_str)
-                .to_string();
-            format!("SetupIconFile={clean_ico}")
-        } else {
-            "".to_string()
-        };
-
-        // 4. Generate .iss script for Ephemeral Standalone Execution (Zero-Footprint, Auto-Delete on Exit)
-        let iss_script = format!(
-            r#"; Zero-Footprint Ephemeral Standalone Application Launcher (Zero Installation, Zero Registry, Zero Terminal, Clean Auto-Delete on Exit)
-#define MyAppName "{app_name}"
-#define MyAppVersion "1.0.0.0"
-#define MyAppPublisher "{app_name} Software LLC"
-#define MyAppExeName "{target_filename}"
-
-[Setup]
-AppId={{{{D37E8841-3A4B-4E31-B61A-54911855AA89}}}}
-AppName={{#MyAppName}}
-AppVersion={{#MyAppVersion}}
-AppPublisher={{#MyAppPublisher}}
-AppCopyright=Copyright (C) 2026 {{#MyAppPublisher}}
-VersionInfoVersion={{#MyAppVersion}}
-VersionInfoCompany={{#MyAppPublisher}}
-VersionInfoDescription={{#MyAppName}} Application Launcher
-VersionInfoProductName={{#MyAppName}}
-VersionInfoProductVersion={{#MyAppVersion}}
-DefaultDirName={{tmp}}\\{{#MyAppName}}
-DirExistsWarning=no
-DisableDirPage=yes
-DisableProgramGroupPage=yes
-DisableReadyPage=yes
-DisableFinishedPage=yes
-DisableWelcomePage=yes
-PrivilegesRequired=lowest
-OutputDir={out_dir}
-OutputBaseFilename={out_filename}
-{setup_icon_line}
-Compression=lzma/max
-SolidCompression=yes
-WizardStyle=modern
-ShowLanguageDialog=no
-Uninstallable=no
-CreateUninstallRegKey=no
-UpdateUninstallLogAppName=no
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
-
-[Files]
-Source: "{epkg_cli}"; DestDir: "{{tmp}}"; DestName: "epkg.exe"; Flags: deleteafterinstall ignoreversion
-Source: "{epkg_payload}"; DestDir: "{{tmp}}"; DestName: "payload.epkg"; Flags: deleteafterinstall ignoreversion
-
-[Code]
-const
-  CREATE_NO_WINDOW = $08000000;
-  INFINITE = $FFFFFFFF;
-  STARTF_USESHOWWINDOW = $00000001;
-
-type
-  TProcessInformation = record
-    hProcess: THandle;
-    hThread: THandle;
-    dwProcessId: DWORD;
-    dwThreadId: DWORD;
-  end;
-
-  TStartupInfo = record
-    cb: DWORD;
-    lpReserved: String;
-    lpDesktop: String;
-    lpTitle: String;
-    dwX: DWORD;
-    dwY: DWORD;
-    dwXSize: DWORD;
-    dwYSize: DWORD;
-    dwXCountChars: DWORD;
-    dwYCountChars: DWORD;
-    dwFillAttribute: DWORD;
-    dwFlags: DWORD;
-    wShowWindow: Word;
-    cbReserved2: Word;
-    lpReserved2: Cardinal;
-    hStdInput: THandle;
-    hStdOutput: THandle;
-    hStdError: THandle;
-  end;
-
-function CreateProcess(
-  lpApplicationName: String;
-  lpCommandLine: String;
-  lpProcessAttributes: Cardinal;
-  lpThreadAttributes: Cardinal;
-  bInheritHandles: Boolean;
-  dwCreationFlags: Cardinal;
-  lpEnvironment: Cardinal;
-  lpCurrentDirectory: String;
-  const lpStartupInfo: TStartupInfo;
-  var lpProcessInformation: TProcessInformation
-): Boolean;
-external 'CreateProcessW@kernel32.dll stdcall';
-
-function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
-external 'WaitForSingleObject@kernel32.dll stdcall';
-
-function GetExitCodeProcess(hProcess: THandle; var lpExitCode: DWORD): Boolean;
-external 'GetExitCodeProcess@kernel32.dll stdcall';
-
-function CloseHandle(hObject: THandle): Boolean;
-external 'CloseHandle@kernel32.dll stdcall';
-
-function SetEnvironmentVariable(lpName, lpValue: String): Boolean;
-external 'SetEnvironmentVariableW@kernel32.dll stdcall';
-
-var
-  PasswordPage: TInputQueryWizardPage;
-
-procedure InitializeWizard;
-begin
-  PasswordPage := CreateInputQueryPage(
-    wpWelcome,
-    '{{#MyAppName}} - Security Verification',
-    'Enter Passkey',
-    'Please enter the decryption passkey to unlock and launch {{#MyAppName}}:'
-  );
-  PasswordPage.Add('Passkey:', True);
-end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
-var
-  Passkey: String;
-begin
-  Result := True;
-  if CurPageID = PasswordPage.ID then
-  begin
-    Passkey := PasswordPage.Values[0];
-    if Passkey = '' then
-    begin
-      MsgBox('Passkey cannot be empty. Please enter your passkey.', mbError, MB_OK);
-      Result := False;
-    end;
-  end;
-end;
-
-function ExecHidden(const ExePath, CmdParams, WorkDir: String; var ExitCode: DWORD): Boolean;
-var
-  SI: TStartupInfo;
-  PI: TProcessInformation;
-  CmdLine: String;
-begin
-  Result := False;
-  ExitCode := 1;
-  
-  SI.cb := SizeOf(SI);
-  SI.dwFlags := STARTF_USESHOWWINDOW;
-  SI.wShowWindow := SW_HIDE;
-  
-  CmdLine := '"' + ExePath + '" ' + CmdParams;
-  
-  if CreateProcess('', CmdLine, 0, 0, False, CREATE_NO_WINDOW, 0, WorkDir, SI, PI) then
-  begin
-    WaitForSingleObject(PI.hProcess, INFINITE);
-    GetExitCodeProcess(PI.hProcess, ExitCode);
-    CloseHandle(PI.hProcess);
-    CloseHandle(PI.hThread);
-    Result := (ExitCode = 0);
-  end;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ExitCode: DWORD;
-  LaunchCode: Integer;
-  EpkgPath, EpkgContainer, TargetExe, TargetDir, Passkey, Params: String;
-begin
-  if CurStep = ssPostInstall then
-  begin
-    TargetDir := ExpandConstant('{{tmp}}');
-    EpkgPath := ExpandConstant('{{tmp}}\\epkg.exe');
-    EpkgContainer := ExpandConstant('{{tmp}}\\payload.epkg');
-    TargetExe := ExpandConstant('{{tmp}}\\{{#MyAppExeName}}');
-    Passkey := PasswordPage.Values[0];
-
-    Params := 'decrypt "' + EpkgContainer + '" "' + TargetExe + '" --passphrase-env FERROSEAL_SFX_PASS --quiet';
-
-    // Pass passphrase via environment variable instead of CLI arguments
-    SetEnvironmentVariable('FERROSEAL_SFX_PASS', Passkey);
-    // Execute silent background decryption (0x08000000 CREATE_NO_WINDOW)
-    if ExecHidden(EpkgPath, Params, TargetDir, ExitCode) then
-    begin
-      SetEnvironmentVariable('FERROSEAL_SFX_PASS', '');
-      if (ExitCode = 0) and FileExists(TargetExe) then
-      begin
-        DeleteFile(EpkgContainer);
-        WizardForm.Visible := False;
-        // Launch target application from temp and wait until user closes it
-        ShellExec('open', TargetExe, '', TargetDir, SW_SHOWNORMAL, ewWaitUntilTerminated, LaunchCode);
-        // Application closed: securely delete decrypted binary from temp immediately
-        DeleteFile(TargetExe);
-      end
-      else
-      begin
-        MsgBox('Authentication Failed: Incorrect passkey provided.', mbCriticalError, MB_OK);
-      end;
-    end
-    else
-    begin
-      MsgBox('Authentication Failed: Incorrect passkey provided.', mbCriticalError, MB_OK);
-    end;
-  end;
-end;
-"#,
-            app_name = app_name,
-            out_dir = out_dir,
-            out_filename = out_filename,
-            target_filename = target_filename,
-            epkg_cli = epkg_cli,
-            epkg_payload = epkg_payload,
-            setup_icon_line = setup_icon_line,
-        );
-
-        let iss_file_path = temp_dir.path().join("installer.iss");
-        std::fs::write(&iss_file_path, iss_script)
-            .map_err(|e| format!("Failed to write Inno script: {e}"))?;
-
-        let mut cmd = std::process::Command::new(&iscc_path);
-        cmd.arg(&iss_file_path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-
-        let status = cmd
-            .status()
-            .map_err(|e| format!("Failed to run Inno Setup Compiler: {e}"))?;
-
-        if !status.success() {
-            return Err("Inno Setup compilation failed.".into());
-        }
-
-        let total_size = std::fs::metadata(&out_path)
-            .map(|m| m.len())
-            .unwrap_or(in_len);
-
-        return Ok(EncryptSummary {
-            input_path: in_path.display().to_string(),
-            output_path: out_path.display().to_string(),
-            bytes_encrypted: total_size,
-            cipher_suite: format!("{:?}", cipher_suite),
-            compression: format!("{:?}", compression),
-            file_id: hex::encode(header.file_id),
-            recipient_count: header.recipients.len(),
-        });
-    }
-
-    // 4. Resolve Native SFX Stub if requested
+    // 4. Resolve Native SFX Stub if requested (Slint GUI stub when `sfx_gui` is true, CLI stub otherwise)
     let stub_bytes_opt = if req.is_sfx
         || out_path
             .extension()
             .map_or(false, |ext| ext.eq_ignore_ascii_case("exe"))
     {
-        Some(resolve_sfx_stub_bytes()?)
+        Some(resolve_sfx_stub_bytes(req.sfx_gui)?)
     } else {
         None
     };
@@ -850,23 +320,27 @@ end;
     })
 }
 
-/// Locate ferroseal-sfx executable stub binary.
-fn resolve_sfx_stub_bytes() -> Result<Vec<u8>, String> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("ferroseal-sfx.exe"));
-            candidates.push(dir.join("ferroseal-sfx"));
-            candidates.push(dir.join("../ferroseal-sfx.exe"));
-            candidates.push(dir.join("../ferroseal-sfx"));
-        }
-    }
-
-    let stub_name = if cfg!(windows) {
-        "ferroseal-sfx.exe"
+/// Locate `ferroseal-sfx` (terminal) or `ferroseal-sfx-gui` (Slint GUI) stub binary.
+fn resolve_sfx_stub_bytes(gui_mode: bool) -> Result<Vec<u8>, String> {
+    let bin_base = if gui_mode {
+        "ferroseal-sfx-gui"
     } else {
         "ferroseal-sfx"
     };
+    let stub_name = if cfg!(windows) {
+        format!("{bin_base}.exe")
+    } else {
+        bin_base.to_string()
+    };
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(&stub_name));
+            candidates.push(dir.join(format!("../{stub_name}")));
+        }
+    }
+
     for prefix in ["", "../", "../../", "../../../"] {
         candidates.push(PathBuf::from(format!("{prefix}target/release/{stub_name}")));
         candidates.push(PathBuf::from(format!("{prefix}target/debug/{stub_name}")));
@@ -881,14 +355,16 @@ fn resolve_sfx_stub_bytes() -> Result<Vec<u8>, String> {
     }
 
     #[cfg(all(feature = "embed-sfx", windows))]
-    {
+    if !gui_mode {
         const EMBEDDED_STUB: &[u8] = include_bytes!("../../../../target/release/ferroseal-sfx.exe");
         if !EMBEDDED_STUB.is_empty() {
             return Ok(EMBEDDED_STUB.to_vec());
         }
     }
 
-    Err("Could not locate 'ferroseal-sfx.exe' launcher stub binary. Build it with `cargo build -p ferroseal-sfx`.".into())
+    Err(format!(
+        "Could not locate '{stub_name}' launcher stub binary. Build it with `cargo build -p {bin_base}`."
+    ))
 }
 
 /// Decrypt a file in the background with real-time progress events.
@@ -1742,37 +1218,6 @@ pub fn open_in_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Locate Inno Setup Compiler (`ISCC.exe`) on the host system.
-fn find_iscc_compiler_desktop() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(parent) = cur.parent() {
-            candidates.push(parent.join("inno\\ISCC.exe"));
-            candidates.push(parent.join("Inno Setup 6\\ISCC.exe"));
-            candidates.push(parent.join("ISCC.exe"));
-            candidates.push(parent.join("..\\inno\\ISCC.exe"));
-            candidates.push(parent.join("..\\ISCC.exe"));
-        }
-    }
-
-    candidates.push(PathBuf::from(
-        "C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe",
-    ));
-    candidates.push(PathBuf::from("C:\\Program Files\\Inno Setup 6\\ISCC.exe"));
-
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local_app_data).join("Programs\\Inno Setup 6\\ISCC.exe"));
-    }
-
-    for c in candidates {
-        if c.exists() && c.is_file() {
-            return Some(c);
-        }
-    }
-    None
-}
-
 /// Check whether the application is running in portable standalone mode.
 #[tauri::command]
 pub fn is_portable_mode() -> bool {
@@ -1784,7 +1229,7 @@ pub fn is_portable_mode() -> bool {
             }
         }
         if let Some(parent) = exe.parent() {
-            if parent.join("inno").exists() || parent.join("README.txt").exists() {
+            if parent.join("README.txt").exists() {
                 return true;
             }
         }

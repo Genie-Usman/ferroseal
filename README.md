@@ -131,7 +131,8 @@ Built with Tauri v2 with zero external network calls or telemetry — includes *
 | [`ferroseal-cli`](crates/ferroseal-cli) | **Core** | `#![forbid(unsafe_code)]` | `ferroseal` command-line tool (`encrypt`, `decrypt`, `verify`, `inspect`, `rotate`, `keygen`, `quorum`, `pack`, `info`) |
 | [`ferroseal-wasm`](crates/ferroseal-wasm) | **Beta** | `#![forbid(unsafe_code)]` | `wasm32-unknown-unknown` bindings powering the zero-backend browser playground (`web/`) |
 | [`ferroseal-ffi`](crates/ferroseal-ffi) | **Beta** | C-ABI boundary | C-compatible shared/static library (`cdylib` / `staticlib`) for C, C++, Python, and Go callers |
-| [`ferroseal-sfx`](crates/ferroseal-sfx) | **Beta** | Win32 launcher only | Optional self-extracting encrypted archive launcher stub |
+| [`ferroseal-sfx`](crates/ferroseal-sfx) | **Beta** | Win32 launcher only | Terminal self-extracting encrypted application launcher stub & shared SFX runtime |
+| [`ferroseal-sfx-gui`](crates/ferroseal-sfx-gui) | **Beta** | None (pure Rust + Slint) | Native zero-console Slint GUI self-decrypting launcher stub (`ferroseal pack --gui`) |
 | [`apps/ferroseal-desktop`](apps/ferroseal-desktop) | **Beta** | None in Rust app | Offline Tauri v2 desktop application (Encrypt, Decrypt, Verify, Rotate, Inspect, Quorum, Keys) |
 | [`ferroseal-fuse`](crates/ferroseal-fuse) | **Experimental** | `#![forbid(unsafe_code)]` | Seekable random-access chunk reader and virtual filesystem abstraction |
 | [`ferroseal-kms-vault`](crates/ferroseal-kms-vault) | **Experimental** | `#![forbid(unsafe_code)]` | HashiCorp Vault Transit envelope provider + in-memory mock for failure injection |

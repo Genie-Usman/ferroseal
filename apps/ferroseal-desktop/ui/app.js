@@ -287,7 +287,8 @@
     elements.encProgressFill.style.width = "0%";
 
     try {
-      const isSfx = elements.encMode.value === "sfx";
+      const isSfx = elements.encMode.value === "sfx" || elements.encMode.value === "sfx-gui";
+      const sfxGui = elements.encMode.value === "sfx-gui";
       const summary = await invoke("encrypt_file", {
         jobId,
         request: {
@@ -305,7 +306,7 @@
           kdf_parallelism: 4,
           threads: null,
           is_sfx: isSfx,
-          sfx_inno: false,
+          sfx_gui: sfxGui,
           app_icon_path: null,
         },
       });

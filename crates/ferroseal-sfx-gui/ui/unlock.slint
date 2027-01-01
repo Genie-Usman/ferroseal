@@ -1,0 +1,342 @@
+import { LineEdit, Palette } from "std-widgets.slint";
+
+export global Theme {
+    out property <color> bg: #0b111b;
+    out property <color> surface: #111927;
+    out property <color> surface-hover: #1a2436;
+    out property <color> border: #1f2b3d;
+    out property <color> border-strong: #2e3e57;
+    out property <color> text: #f1f5f9;
+    out property <color> text-muted: #94a3b8;
+    out property <color> text-subtle: #64748b;
+    out property <color> accent: #10b981;
+    out property <color> accent-hover: #059669;
+    out property <color> accent-soft: #10b98122;
+    out property <color> danger: #f87171;
+    out property <color> danger-bg: #ef44441a;
+    out property <color> danger-border: #ef444455;
+    out property <color> warn: #fbbf24;
+    out property <color> warn-bg: #f59e0b1a;
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 8px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.primary ? transparent : Theme.border-strong;
+    background: !root.enabled
+        ? (root.primary ? Theme.accent.with-alpha(0.35) : Theme.surface)
+        : touch.has-hover
+            ? (root.primary ? Theme.accent-hover : Theme.surface-hover)
+            : (root.primary ? Theme.accent : Theme.surface);
+
+    animate background { duration: 150ms; }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: !root.enabled
+                ? Theme.text-muted
+                : (root.primary ? #04130d : Theme.text);
+            font-size: 0.875rem;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component UnlockWindow inherits Window {
+    title: "FerroSeal — Unlock Protected Application";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 480px;
+    min-width: 460px;
+    preferred-height: 390px;
+    min-height: 360px;
+    background: Theme.bg;
+
+    in property <string> app-subtitle: "Encrypted .epkg Application Payload";
+    in property <string> cipher-badge: "AES-256-GCM";
+    in property <string> size-badge: "0.00 MB";
+    in property <bool> is-preview: false;
+    in property <bool> is-busy: false;
+    in property <float> progress: 0.0;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+    in-out property <string> passkey: "";
+    in-out property <bool> show-passkey: false;
+
+    callback unlock-requested(string);
+    callback cancel-requested();
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        pass-input.focus();
+    }
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 16px;
+
+        // Header: Mascot Shield + Title + Crypto Badges
+        HorizontalLayout {
+            spacing: 14px;
+            alignment: start;
+
+            Rectangle {
+                width: 52px;
+                height: 52px;
+                border-radius: 12px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                clip: true;
+
+                Image {
+                    width: 48px;
+                    height: 48px;
+                    source: @image-url("../assets/icon.png");
+                    image-fit: contain;
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                alignment: center;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: "Unlock Protected Application";
+                    color: Theme.text;
+                    font-size: 1.05rem;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.app-subtitle;
+                    color: Theme.text-muted;
+                    font-size: 0.8rem;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    padding-top: 2px;
+                    alignment: start;
+
+                    Rectangle {
+                        height: 20px;
+                        border-radius: 5px;
+                        background: Theme.accent-soft;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: root.cipher-badge;
+                                color: Theme.accent;
+                                font-size: 0.7rem;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 20px;
+                        border-radius: 5px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: root.size-badge;
+                                color: Theme.text-muted;
+                                font-size: 0.7rem;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stub preview notice when launched without appended payload
+        if root.is-preview : Rectangle {
+            border-radius: 8px;
+            background: Theme.warn-bg;
+            border-width: 1px;
+            border-color: Theme.warn.with-alpha(0.35);
+
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Launcher stub preview — pack an executable with: ferroseal pack --gui <app>";
+                    color: Theme.warn;
+                    font-size: 0.78rem;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Passkey Card
+        Rectangle {
+            border-radius: 10px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+
+                Text {
+                    text: "Passkey or Private Identity Key";
+                    color: Theme.text-muted;
+                    font-size: 0.78rem;
+                    font-weight: 600;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    pass-input := LineEdit {
+                        horizontal-stretch: 1;
+                        height: 36px;
+                        enabled: !root.is-busy && !root.is-preview;
+                        text <=> root.passkey;
+                        input-type: root.show-passkey ? InputType.text : InputType.password;
+                        placeholder-text: "Enter passkey or epkg-pq-sec:... / epkg-sec:...";
+                        accepted => {
+                            if !root.is-busy && !root.is-preview && root.passkey != "" {
+                                root.unlock-requested(root.passkey);
+                            }
+                        }
+                    }
+
+                    ActionButton {
+                        width: 64px;
+                        height: 36px;
+                        label: root.show-passkey ? "Hide" : "Show";
+                        primary: false;
+                        enabled: !root.is-busy;
+                        clicked => {
+                            root.show-passkey = !root.show-passkey;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Decrypts in an isolated ephemeral sandbox and shreds on exit.";
+                    color: Theme.text-subtle;
+                    font-size: 0.73rem;
+                }
+            }
+        }
+
+        // Inline error feedback
+        if root.error-text != "" : Rectangle {
+            border-radius: 8px;
+            background: Theme.danger-bg;
+            border-width: 1px;
+            border-color: Theme.danger-border;
+
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.error-text;
+                    color: Theme.danger;
+                    font-size: 0.8rem;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Live Argon2id / streaming decryption progress
+        if root.is-busy : VerticalLayout {
+            spacing: 6px;
+
+            Text {
+                text: root.status-text;
+                color: Theme.accent;
+                font-size: 0.8rem;
+                font-weight: 500;
+            }
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                clip: true;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    height: 100%;
+                    width: parent.width * root.progress.clamp(0.0, 1.0);
+                    border-radius: 3px;
+                    background: Theme.accent;
+                    animate width { duration: 120ms; }
+                }
+            }
+        }
+
+        // Spacer
+        Rectangle { vertical-stretch: 1; }
+
+        // Action row
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+
+            ActionButton {
+                label: "Cancel";
+                primary: false;
+                enabled: !root.is-busy;
+                clicked => { root.cancel-requested(); }
+            }
+
+            ActionButton {
+                label: root.is-busy ? "Unlocking..." : "Unlock & Launch";
+                primary: true;
+                enabled: !root.is-busy && !root.is-preview && root.passkey != "";
+                clicked => { root.unlock-requested(root.passkey); }
+            }
+        }
+
+        // Footer attribution
+        HorizontalLayout {
+            alignment: space-between;
+            Text {
+                text: "FerroSeal • Authenticated .epkg Container";
+                color: Theme.text-subtle;
+                font-size: 0.7rem;
+            }
+            Text {
+                text: "Powered by Slint";
+                color: Theme.text-subtle;
+                font-size: 0.7rem;
+            }
+        }
+    }
+}

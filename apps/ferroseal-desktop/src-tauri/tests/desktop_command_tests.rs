@@ -63,7 +63,7 @@ fn test_desktop_encrypt_decrypt_passphrase() {
         kdf_parallelism: 1,
         threads: Some(2),
         is_sfx: false,
-        sfx_inno: false,
+        sfx_gui: false,
         app_icon_path: None,
     };
 
@@ -136,7 +136,7 @@ fn test_desktop_multi_recipient_x25519() {
         kdf_parallelism: 1,
         threads: None,
         is_sfx: false,
-        sfx_inno: false,
+        sfx_gui: false,
         app_icon_path: None,
     };
 
@@ -198,7 +198,7 @@ fn test_desktop_hybrid_pqc_ml_kem_768_roundtrip() {
         kdf_parallelism: 1,
         threads: None,
         is_sfx: false,
-        sfx_inno: false,
+        sfx_gui: false,
         app_icon_path: None,
     };
 
@@ -267,7 +267,7 @@ fn test_desktop_verify_rotate_and_quorum_workflows() {
             kdf_parallelism: 1,
             threads: Some(1),
             is_sfx: false,
-            sfx_inno: false,
+            sfx_gui: false,
             app_icon_path: None,
         },
         None,
@@ -374,7 +374,7 @@ fn test_desktop_cancellation_and_cleanup() {
         kdf_parallelism: 1,
         threads: Some(1),
         is_sfx: false,
-        sfx_inno: false,
+        sfx_gui: false,
         app_icon_path: None,
     };
 
@@ -412,7 +412,7 @@ fn test_desktop_sfx_packing() {
         kdf_parallelism: 1,
         threads: Some(2),
         is_sfx: true,
-        sfx_inno: false,
+        sfx_gui: false,
         app_icon_path: None,
     };
 
@@ -425,6 +425,50 @@ fn test_desktop_sfx_packing() {
     assert_eq!(summary.bytes_encrypted, sfx_len);
 
     // Verify 64-byte SFX trailer
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(&out_path).unwrap();
+    file.seek(SeekFrom::End(-64)).unwrap();
+    let mut trailer = [0u8; 64];
+    file.read_exact(&mut trailer).unwrap();
+    assert_eq!(&trailer[56..64], b"EPKGSFX\0");
+}
+
+#[test]
+fn test_desktop_slint_gui_sfx_packing() {
+    let tmp = tempdir().expect("tempdir creation");
+    let in_path = tmp.path().join("protected_gui_mock.exe");
+    let out_path = tmp.path().join("protected_gui_launcher.exe");
+
+    std::fs::write(&in_path, b"MOCK_EXECUTABLE_FOR_SLINT_GUI_SFX").unwrap();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    let req = EncryptRequest {
+        input_path: in_path.to_str().unwrap().to_string(),
+        output_path: Some(out_path.to_str().unwrap().to_string()),
+        passphrase: Some("SlintSfxPassword2026!".into()),
+        key_file_path: None,
+        recipients: vec![],
+        cipher: "Aes256Gcm".into(),
+        compress: "zstd".into(),
+        compress_level: 3,
+        chunk_size: 64 * 1024,
+        kdf_memory_kib: 1024,
+        kdf_iterations: 1,
+        kdf_parallelism: 1,
+        threads: Some(2),
+        is_sfx: true,
+        sfx_gui: true,
+        app_icon_path: None,
+    };
+
+    let summary = execute_encryption_core("job-sfx-gui", &cancel_flag, req, None)
+        .expect("Slint GUI SFX packing should succeed");
+
+    assert!(out_path.exists());
+    let sfx_len = std::fs::metadata(&out_path).unwrap().len();
+    assert!(sfx_len > 64);
+    assert_eq!(summary.bytes_encrypted, sfx_len);
+
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(&out_path).unwrap();
     file.seek(SeekFrom::End(-64)).unwrap();
