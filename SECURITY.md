@@ -1,0 +1,45 @@
+# Security Policy
+
+## Audit Status
+
+> **Important:** FerroSeal (`epkg`) is built on widely vetted Rust cryptography crates (`aes-gcm`, `chacha20poly1305`, `argon2`, `x25519-dalek`, `ml-kem`, `sha2`, `hmac`, `zeroize`, `subtle`), **but the `.epkg` container format and workspace implementation have not yet undergone an independent third-party security audit.**
+>
+> Evaluate your risk profile accordingly before using FerroSeal to protect high-value production secrets.
+
+---
+
+## Threat Model
+
+### What FerroSeal Protects Against
+- **Confidentiality at rest & in transit:** Payloads are encrypted with a fresh random 256-bit Data Encryption Key (DEK) per container using `AES-256-GCM` or `ChaCha20-Poly1305`.
+- **Chunk tampering, reordering, duplication, and truncation:** Each chunk derives a unique 96-bit nonce and binds `FileID || ChunkIndex || IsFinalChunk || ChunkLength` into the AEAD Associated Data (AAD).
+- **Header tampering:** Metadata and recipient slots are integrity-checked with an HMAC-SHA256 Header-MAC verified in constant time.
+- **Offline brute-force attacks:** Passphrase slots use `Argon2id` (default `m = 64 MiB`, `t = 3`, `p = 4`) with a random salt per container.
+- **Harvest-now-decrypt-later (quantum adversaries):** Hybrid recipient slots combine classical `X25519` and NIST FIPS 203 `ML-KEM-768` via an HKDF combiner so confidentiality holds as long as at least one primitive remains unbroken.
+- **Key residency in RAM / swap:** Key material is wrapped in `Zeroizing` / `SecretKey` types and best-effort locked in physical RAM via `mlock` (Unix) / `VirtualLock` (Windows).
+
+### Non-Goals & Out of Scope
+- **Compromised host OS:** FerroSeal cannot defend against rootkits, keyloggers, or privileged memory inspection on an already compromised machine.
+- **Metadata / traffic analysis:** File sizes, exact timestamps (if stored), and recipient slot counts are visible in container metadata.
+- **FIPS 140-3 Certification:** The `epkg_core::fips` module provides **Power-On Self-Tests (RFC 4231 / NIST Known-Answer Tests)** for regression and runtime integrity checks. It does **not** constitute CMVP / FIPS 140-3 laboratory certification.
+
+---
+
+## Unsafe Code Policy
+
+- Pure cryptographic and CLI crates (`epkg-crypto-agility`, `epkg-cli`, `epkg-fuse`, `epkg-kms-vault`) enforce `#![forbid(unsafe_code)]`.
+- Every remaining `unsafe` block is isolated to OS memory locking (`epkg-core/src/memory/locked.rs`), POSIX UID lookup (`epkg-local-kms/src/policy.rs`), the C-ABI boundary (`epkg-ffi`), or Win32 process launching (`epkg-sfx`), and requires an explicit `// SAFETY:` justification.
+
+---
+
+## Reporting a Vulnerability
+
+Please **do not** open a public GitHub issue for suspected security vulnerabilities.
+
+Instead, report vulnerabilities privately via **GitHub Security Advisories** (`Security` -> `Advisories` -> `Report a vulnerability` on this repository). Please include:
+- Affected crate(s) and version / commit hash
+- Reproduction steps or proof-of-concept test case
+- Impact assessment (confidentiality, integrity, availability, or memory safety)
+
+We aim to acknowledge reports within **72 hours** and coordinate disclosure once a fix is verified.
+

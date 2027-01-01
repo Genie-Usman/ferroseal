@@ -1,0 +1,48 @@
+[package]
+name = "epkg-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform offline desktop GUI for FerroSeal (.epkg) encrypted containers"
+
+[lib]
+name = "epkg_desktop_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "ferroseal-desktop"
+path = "src/main.rs"
+
+[features]
+default = []
+embed-sfx = []
+
+[dependencies]
+epkg-core = { workspace = true }
+epkg-local-kms = { workspace = true }
+
+tauri = { version = "2.1", features = ["wry"] }
+tauri-plugin-dialog = "2.7"
+tauri-plugin-fs = "2.5"
+rfd = "0.16"
+
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+hex = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+tempfile = { workspace = true }
+sha2 = { workspace = true }
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[lints]
+workspace = true

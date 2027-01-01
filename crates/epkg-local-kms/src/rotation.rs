@@ -1,0 +1,166 @@
+//! Header-only Key Rotation Engine (§9.1).
+//!
+//! Unwraps the ephemeral DEK with the old KEK, re-wraps it under the new KEK,
+//! updates the container header metadata and Header-MAC, and copies encrypted
+//! chunks directly without payload re-encryption ($\mathcal{O}(1)$ crypto work relative to file size).
+
+use super::provider::KmsProvider;
+use epkg_core::error::Result;
+use epkg_core::format::ContainerHeader;
+use std::io::{Read, Write};
+
+/// Engine for re-wrapping `.epkg` container keys without payload re-encryption.
+pub struct ContainerRotator;
+
+impl ContainerRotator {
+    /// Rotate the key of an `.epkg` container from `old_provider` to `new_provider`.
+    ///
+    /// Reads container from `reader` and streams the rotated container to `writer`.
+    ///
+    /// # Errors
+    /// Returns `CoreError::AuthFailure` if `old_provider` fails to unwrap the DEK.
+    pub fn rotate<R: Read, W: Write, P1: ?Sized + KmsProvider, P2: ?Sized + KmsProvider>(
+        reader: &mut R,
+        writer: &mut W,
+        old_provider: &P1,
+        new_provider: &P2,
+    ) -> Result<(ContainerHeader, u64)> {
+        // 1. Read existing container header
+        let mut old_header = ContainerHeader::read_from(reader, None)?;
+
+        // 2. Unwrap DEK using old provider
+        let dek = old_provider.unwrap_key(&old_header.wrapped_dek)?;
+
+        // 3. Verify Header-MAC with unwrapped DEK
+        let old_mac_key = epkg_core::crypto::derive_header_mac_key(&dek);
+        let canonical_payload = old_header.canonical_payload();
+        epkg_core::crypto::verify_header_mac(
+            &old_mac_key,
+            &canonical_payload,
+            &old_header.header_mac,
+        )?;
+
+        // 4. Re-wrap DEK under new provider
+        let new_wrapped_dek = new_provider.wrap_key(&dek)?;
+
+        // 5. Update header metadata with new provider parameters and KDF settings
+        old_header.wrapped_dek.clone_from(&new_wrapped_dek);
+        old_header.key_identifier = new_provider.key_identifier();
+        new_provider.update_header_kdf(&mut old_header);
+
+        let new_slot = epkg_core::format::RecipientSlot {
+            recipient_id: old_header.kdf_salt.to_vec(),
+            slot_type: epkg_core::format::SlotType::Passphrase,
+            ephemeral_pubkey: Vec::new(),
+            kdf_salt: old_header.kdf_salt,
+            wrapped_dek: new_wrapped_dek,
+            extra_params: {
+                let mut p = Vec::with_capacity(12);
+                p.extend_from_slice(&old_header.kdf_memory_kib.to_le_bytes());
+                p.extend_from_slice(&old_header.kdf_iterations.to_le_bytes());
+                p.extend_from_slice(&old_header.kdf_parallelism.to_le_bytes());
+                p
+            },
+        };
+        old_header.set_recipients(vec![new_slot]);
+
+        // 6. Compute new Header-MAC and write updated header
+        let new_mac_key = epkg_core::crypto::derive_header_mac_key(&dek);
+        old_header.write_to(writer, &new_mac_key)?;
+
+        // 7. Copy all encrypted chunks directly to writer (Zero chunk re-encryption)
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut chunk_bytes_copied: u64 = 0;
+
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buffer[..n])?;
+            chunk_bytes_copied += n as u64;
+        }
+
+        writer.flush()?;
+        Ok((old_header, chunk_bytes_copied))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::argon::PassphraseProvider;
+    use crate::keyfile::KeyfileProvider;
+    use epkg_core::format::DEFAULT_CHUNK_SIZE;
+    use epkg_core::memory::SecretKey;
+    use epkg_core::stream::{SyncDecryptor, SyncEncryptor};
+    use epkg_core::CipherSuite;
+    use std::io::Cursor;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_header_only_key_rotation_roundtrip() {
+        let dir = tempdir().unwrap();
+        let key_path = dir.path().join("rotation_target.key");
+        let keyfile_provider = KeyfileProvider::generate(&key_path).unwrap();
+
+        let old_pass_provider =
+            PassphraseProvider::new_with_fresh_salt("initial-passphrase", 1024, 1, 1).unwrap();
+
+        let dek = SecretKey::generate();
+        let wrapped_dek = old_pass_provider.wrap_key(&dek).unwrap();
+
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            DEFAULT_CHUNK_SIZE,
+            wrapped_dek,
+            old_pass_provider.salt,
+            1024,
+            1,
+            1,
+        );
+
+        let plaintext = b"Payload that will NOT be re-encrypted during key rotation 123456789!";
+        let mut initial_container = Vec::new();
+        SyncEncryptor::encrypt(
+            &mut Cursor::new(plaintext),
+            &mut initial_container,
+            &dek,
+            &mut header,
+        )
+        .unwrap();
+
+        // Perform rotation from PassphraseProvider -> KeyfileProvider
+        let mut rotated_container = Vec::new();
+        let (rotated_hdr, copied_bytes) = ContainerRotator::rotate(
+            &mut Cursor::new(&initial_container),
+            &mut rotated_container,
+            &old_pass_provider,
+            &keyfile_provider,
+        )
+        .unwrap();
+
+        assert!(copied_bytes > 0);
+        assert_eq!(
+            rotated_hdr.key_identifier,
+            keyfile_provider.key_identifier()
+        );
+
+        // Decrypt using the new KeyfileProvider!
+        let unwrapped_dek = keyfile_provider
+            .unwrap_key(&rotated_hdr.wrapped_dek)
+            .unwrap();
+        assert_eq!(dek, unwrapped_dek);
+
+        let mut decrypted = Vec::new();
+        let (_, dec_len) = SyncDecryptor::decrypt(
+            &mut Cursor::new(&rotated_container),
+            &mut decrypted,
+            &unwrapped_dek,
+        )
+        .unwrap();
+
+        assert_eq!(dec_len, plaintext.len() as u64);
+        assert_eq!(&decrypted, plaintext);
+    }
+}

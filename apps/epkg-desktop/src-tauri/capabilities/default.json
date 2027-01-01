@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for the Encryptor desktop window. Grants the core API set to the local frontend, which is required for `event.listen` (used by the native drag-and-drop `tauri://drag-*` events and the `progress-event` stream). Without this capability every `listen()` call is rejected by the ACL because core plugin commands are always enforced and default-deny.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}

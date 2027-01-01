@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/epkg-core",
+    "crates/epkg-local-kms",
+    "crates/epkg-crypto-agility",
+    "crates/epkg-cli",
+    "crates/epkg-ffi",
+    "crates/epkg-sfx",
+    "crates/epkg-fuse",
+    "crates/epkg-kms-vault",
+    "apps/epkg-desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+authors = ["FerroSeal Contributors"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Genie-Usman/ferroseal"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[workspace.dependencies]
+# Workspace Crates
+epkg-core = { path = "crates/epkg-core", version = "0.1.0" }
+epkg-local-kms = { path = "crates/epkg-local-kms", version = "0.1.0" }
+epkg-crypto-agility = { path = "crates/epkg-crypto-agility", version = "0.1.0" }
+
+# Tauri Desktop Framework
+tauri-build = { version = "2.1", features = [] }
+
+# Serialization & Protocol Buffers
+prost = "0.13"
+bytes = "1.10"
+
+# Memory Hygiene & Security
+zeroize = { version = "1.8", features = ["derive"] }
+secrecy = "0.10"
+subtle = "2.6"
+
+# Pure Rust Cryptographic Primitives
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+zstd = "0.13"
+
+# Post-Quantum & Hybrid Cryptography
+ml-kem = "0.2"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+# OS Keystore & Local Security
+keyring = "3.6"
+
+# Async & Concurrency
+tokio = { version = "1.43", features = ["full"] }
+rayon = "1.10"
+crossbeam-channel = "0.5"
+
+# CLI & Ergonomics
+clap = { version = "4.5", features = ["derive", "cargo", "env"] }
+indicatif = "0.17"
+colored = "3.0"
+
+# Utilities & Error Handling
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+
+# Benchmarking & Testing
+criterion = { version = "0.5", features = ["async_tokio"] }
+proptest = "1.6"
+tempfile = "3.17"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

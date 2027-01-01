@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package epkg.format.v3;
+
+// Symmetric AEAD cipher suite used for chunk encryption
+enum CipherSuiteProto {
+  CIPHER_UNSPECIFIED = 0;
+  AES_256_GCM = 1;
+  CHACHA20_POLY1305 = 2;
+}
+
+// Compression algorithm applied prior to chunk encryption
+enum CompressionProto {
+  COMPRESSION_NONE = 0;
+  COMPRESSION_ZSTD = 1;
+}
+
+// Multi-recipient envelope slot type
+enum SlotTypeProto {
+  SLOT_PASSPHRASE = 0;              // Argon2id passphrase derivation
+  SLOT_X25519 = 1;                  // Classical X25519 ECDH + HKDF
+  SLOT_HYBRID_PQC = 2;              // Post-Quantum Hybrid (X25519 + ML-KEM-768)
+  SLOT_QUORUM_RECOVERY = 3;        // Shamir's Secret Sharing (M-of-N) Quorum Recovery
+}
+
+// Argon2id Key Derivation Function parameters
+message KdfParametersProto {
+  bytes salt = 1;              // 16-byte random salt
+  uint32 memory_kib = 2;       // Memory cost in KiB (default: 65536 = 64MB)
+  uint32 iterations = 3;       // Time cost / iteration count (default: 3)
+  uint32 parallelism = 4;      // Parallelism factor / lanes (default: 4)
+}
+
+// Multi-recipient envelope recipient slot
+message RecipientSlotProto {
+  bytes recipient_id = 1;         // 16-byte UUID, public-key fingerprint, or hash
+  SlotTypeProto slot_type = 2;    // Recipient slot type
+  bytes ephemeral_pubkey = 3;     // Ephemeral public key / encapsulation ciphertext (if asymmetric/KEM)
+  bytes kdf_salt = 4;             // Salt used for KDF derivation (if passphrase/symmetric)
+  bytes wrapped_dek = 5;          // DEK encrypted under this recipient's derived KEK (ciphertext + 16B tag)
+  bytes extra_params = 6;         // Optional slot-specific parameters (e.g., Argon2 cost params)
+}
+
+// Shamir's Secret Sharing (M-of-N) break-glass emergency recovery slot
+message QuorumRecoverySlotProto {
+  bytes slot_id = 1;              // 16-byte unique identifier for the quorum policy
+  uint32 threshold_m = 2;         // Minimum shares required for reconstruction (M)
+  uint32 total_shares_n = 3;      // Total shares minted (N)
+  bytes ephemeral_salt = 4;       // 32-byte salt for share derivation and key binding
+  bytes wrapped_dek = 5;          // DEK encrypted under reconstructed Master Recovery Key (MRK)
+  bytes commitment_hash = 6;      // SHA-256 hash commitment to verify MRK integrity on reconstruction
+}
+
+// Key-value metadata pair for deterministic canonical signing
+message MetadataEntryProto {
+  string key = 1;
+  string value = 2;
+}
+
+// Canonical .epkg container metadata header
+message EpkgHeaderProto {
+  bytes file_id = 1;                     // Random per-file 128-bit unique identifier (16 bytes)
+  uint32 container_version = 2;          // Container specification version (e.g. 3)
+  CipherSuiteProto cipher_suite = 3;     // Symmetric AEAD cipher suite
+  bytes base_iv = 4;                     // Random per-file 96-bit base initialization vector (12 bytes)
+  uint32 chunk_size = 5;                 // Plaintext chunk size in bytes (default: 65536)
+  bytes encrypted_dek = 6;               // [Legacy/Fallback] Wrapped Data Encryption Key (DEK)
+  KdfParametersProto kdf_parameters = 7; // [Legacy/Fallback] KDF parameters for passphrase-derived KEK
+  string key_identifier = 8;             // Optional fingerprint or identifier for local keyfile / OS keystore
+  bytes header_mac = 9;                  // 256-bit HMAC-SHA256 tag covering canonical metadata (32 bytes)
+  CompressionProto compression = 10;     // Pre-encryption compression algorithm
+  int32 compression_level = 11;          // Compression level (e.g. 3 for zstd)
+  repeated RecipientSlotProto recipients = 12; // Multi-recipient envelope slots
+  repeated QuorumRecoverySlotProto quorum_slots = 13; // Shamir quorum break-glass recovery slots
+  repeated MetadataEntryProto custom_metadata = 14; // Deterministically ordered custom metadata
+}

@@ -1,0 +1,42 @@
+# Rust / Cargo build outputs (matches root and nested crates)
+target/
+**/*.rs.bk
+*.pdb
+
+# Release & packaging outputs (published via GitHub Releases, never committed)
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.msi
+*.dmg
+*.AppImage
+
+# Fuzzing corpus & crash artifacts
+crates/*/fuzz/artifacts/
+crates/*/fuzz/corpus/
+
+# IDE & Editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Logs, temporary files & local keys
+*.log
+*.epkg
+*.key
+*.pfx
+*.pem
+scratch/
+.env
+.env.*
+
+
+# Python bytecode
+__pycache__/
+*.pyc
+
