@@ -34,6 +34,7 @@ Thumbs.db
 scratch/
 .env
 .env.*
+ROADMAP.md
 
 
 # Python bytecode
