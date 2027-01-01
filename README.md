@@ -6,7 +6,8 @@
 
 **Post-Quantum Streaming Encrypted Container Engine, CLI, WebAssembly, C-ABI & Offline Desktop Suite in Rust (`.epkg`)**
 
-[![Rust](https://img.shields.io/badge/Rust-1.83%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
+[![Crates.io](https://img.shields.io/crates/v/ferroseal-cli.svg?color=fc8d62&logo=rust)](https://crates.io/crates/ferroseal-cli)
+[![docs.rs](https://img.shields.io/docsrs/ferroseal-core)](https://docs.rs/ferroseal-core)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](#license)
 [![Release](https://img.shields.io/github/v/release/Genie-Usman/ferroseal?color=10b981)](https://github.com/Genie-Usman/ferroseal/releases)
 [![CI](https://github.com/Genie-Usman/ferroseal/actions/workflows/ci.yml/badge.svg)](https://github.com/Genie-Usman/ferroseal/actions/workflows/ci.yml)
@@ -53,7 +54,12 @@ It bridges the gap between simple single-file encryptors (like `age`) and legacy
 
 ## Quickstart
 
-### Install Prebuilt Binaries (Recommended)
+### Install via Cargo (`crates.io`)
+```bash
+cargo install ferroseal-cli
+```
+
+### Or Download Prebuilt Binaries
 Download prebuilt `ferroseal` CLI archives (Linux, macOS, Windows) and `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/Genie-Usman/ferroseal/releases)**, or try it immediately with zero install in the **[WebAssembly Browser Playground](https://genie-usman.github.io/ferroseal/)**.
 
 ### Build from Source (Rust 1.83+)
