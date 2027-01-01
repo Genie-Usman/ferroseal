@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 PackageIdentifier: GenieUsman.FerroSeal
 PackageVersion: 0.2.1
 PackageLocale: en-US
@@ -10,6 +10,7 @@ PackageName: FerroSeal
 PackageUrl: https://genie-usman.github.io/ferroseal/
 License: MIT OR Apache-2.0
 LicenseUrl: https://github.com/Genie-Usman/ferroseal/blob/main/LICENSE-MIT
+Copyright: Copyright (c) 2026 FerroSeal Contributors
 ShortDescription: Offline post-quantum streaming file and archive encryption desktop suite (.epkg)
 Description: >-
   FerroSeal is an open-source, offline-first file and archive encryption engine
@@ -25,4 +26,4 @@ Tags:
   - security
 ReleaseNotesUrl: https://github.com/Genie-Usman/ferroseal/releases/tag/v0.2.1
 ManifestType: defaultLocale
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
