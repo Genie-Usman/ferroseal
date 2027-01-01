@@ -15,7 +15,11 @@
 [![WebAssembly](https://img.shields.io/badge/WASM-Browser%20Playground-654ff0.svg)](https://genie-usman.github.io/ferroseal/)
 [![Memory Safe](https://img.shields.io/badge/Pure%20Crypto-forbid(unsafe__code)-brightgreen.svg)](SECURITY.md)
 
-**[Download Prebuilt Binaries](https://github.com/Genie-Usman/ferroseal/releases) • [Try Browser WASM Playground](https://genie-usman.github.io/ferroseal/) • [Container Spec](docs/SPEC.md) • [Security Policy](SECURITY.md)**
+**[Download Installers & Binaries](https://github.com/Genie-Usman/ferroseal/releases) • [Try Browser WASM Playground](https://genie-usman.github.io/ferroseal/) • [Container Spec](docs/SPEC.md) • [Security Policy](SECURITY.md)**
+
+<br/>
+
+<img src="docs/assets/demo.gif" alt="FerroSeal CLI 15-second Post-Quantum Encryption Demo" width="840" />
 
 </div>
 
@@ -54,13 +58,23 @@ It bridges the gap between simple single-file encryptors (like `age`) and legacy
 
 ## Quickstart
 
+### Install via Homebrew (macOS & Linux)
+```bash
+# CLI (macOS Apple Silicon, macOS Intel, Linux x86_64)
+brew install genie-usman/tap/ferroseal
+
+# Offline Desktop GUI (macOS Apple Silicon)
+brew install --cask genie-usman/tap/ferroseal-desktop
+```
+
 ### Install via Cargo (`crates.io`)
 ```bash
 cargo install ferroseal-cli
 ```
 
-### Or Download Prebuilt Binaries
-Download prebuilt `ferroseal` CLI archives (Linux, macOS, Windows) and `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/Genie-Usman/ferroseal/releases)**, or try it immediately with zero install in the **[WebAssembly Browser Playground](https://genie-usman.github.io/ferroseal/)**.
+### Download Prebuilt Installers & Binaries (Windows, macOS, Linux)
+Download ready-to-run Desktop installers (`.msi`, `.exe`, `.dmg`, `.deb`, `.AppImage`), CLI archives, and `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/Genie-Usman/ferroseal/releases)** — or try FerroSeal with zero install in the **[WebAssembly Browser Playground](https://genie-usman.github.io/ferroseal/)**.  
+*(Validated Windows Winget manifests for `GenieUsman.FerroSeal` and `GenieUsman.FerroSeal.CLI` are included under [`packaging/winget/`](packaging/winget/).)*
 
 ### Build from Source (Rust 1.83+)
 ```bash
@@ -94,6 +108,16 @@ ferroseal quorum split --threshold 3 --shares 5 --out-dir ./shares
 # 7. Decrypt and authenticate (passphrase or --identity alice.key)
 ferroseal decrypt backup.tar.epkg --output backup.tar
 ```
+
+---
+
+## Offline Desktop Suite (`FerroSeal Desktop`)
+
+Built with Tauri v2 with zero external network calls or telemetry — includes **Encrypt**, **Decrypt**, **Verify**, **Rotate**, **Inspect**, **Quorum**, and **Post-Quantum Keys** tabs with automatic CPU hardware acceleration detection.
+
+| Encrypt (Argon2id + Hybrid ML-KEM-768 + Zstd) | Non-Decrypting Container Inspector |
+| :---: | :---: |
+| ![FerroSeal Desktop Encrypt](docs/assets/desktop-encrypt.png) | ![FerroSeal Desktop Inspect](docs/assets/desktop-inspect.png) |
 
 ---
 

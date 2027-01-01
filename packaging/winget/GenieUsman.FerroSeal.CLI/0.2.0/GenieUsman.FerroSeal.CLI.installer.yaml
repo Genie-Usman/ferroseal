@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: GenieUsman.FerroSeal.CLI
+PackageVersion: 0.2.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: ferroseal.exe
+    PortableCommandAlias: ferroseal
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Genie-Usman/ferroseal/releases/download/v0.2.0/ferroseal-v0.2.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: 101F9F7D4A0FC8B601DB029831FF9EB673EB71F430572DAFAF04074EA92FFD43
+ManifestType: installer
+ManifestVersion: 1.6.0

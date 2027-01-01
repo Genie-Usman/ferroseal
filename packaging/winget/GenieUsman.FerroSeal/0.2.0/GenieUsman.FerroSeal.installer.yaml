@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: GenieUsman.FerroSeal
+PackageVersion: 0.2.0
+InstallerLocale: en-US
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Genie-Usman/ferroseal/releases/download/v0.2.0/FerroSeal_0.2.0_x64-setup.exe
+    InstallerSha256: D541E6FB2CA690D1AA241E27D58397F4A1511F82E71EB32C6EF1F736FA237D24
+ManifestType: installer
+ManifestVersion: 1.6.0
