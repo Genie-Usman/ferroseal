@@ -7,7 +7,6 @@ use ferroseal_core::memory::SecretKey;
 use ferroseal_local_kms::quorum::{reconstruct_secret, split_secret, RecoveryShare};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use std::fs::File;
 use std::io::Write;
 
 /// Execute the `ferroseal quorum` command hierarchy.
@@ -85,7 +84,7 @@ fn run_split(args: QuorumSplitArgs, json_mode: bool, quiet_mode: bool) -> Result
                 }
                 #[cfg(not(unix))]
                 {
-                    File::create(&file_path)
+                    std::fs::File::create(&file_path)
                 }
             }
             .with_context(|| format!("Failed to create share file: {:?}", file_path))?;
