@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: GenieUsman.FerroSeal.CLI
+PackageVersion: 0.2.1
+PackageLocale: en-US
+Publisher: FerroSeal Contributors
+PublisherUrl: https://github.com/Genie-Usman/ferroseal
+PublisherSupportUrl: https://github.com/Genie-Usman/ferroseal/issues
+Author: FerroSeal Contributors
+PackageName: FerroSeal CLI
+PackageUrl: https://genie-usman.github.io/ferroseal/
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/Genie-Usman/ferroseal/blob/main/LICENSE-MIT
+ShortDescription: Post-quantum streaming file and archive encryption CLI in Rust (.epkg)
+Tags:
+  - cli
+  - encryption
+  - cryptography
+  - post-quantum
+  - ml-kem
+  - rust
+ReleaseNotesUrl: https://github.com/Genie-Usman/ferroseal/releases/tag/v0.2.1
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

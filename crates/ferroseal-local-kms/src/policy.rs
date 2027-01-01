@@ -51,6 +51,7 @@ impl PolicyRule {
 
 /// OS User session and process context for local access control decisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::unsafe_derive_deserialize)] // Plain data fields only; `unsafe` is limited to `libc::geteuid()` in `current()`.
 pub struct UserContext {
     /// Current OS username.
     pub username: String,

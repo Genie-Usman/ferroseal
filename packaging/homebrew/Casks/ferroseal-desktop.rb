@@ -1,6 +1,6 @@
 cask "ferroseal-desktop" do
-  version "0.2.0"
-  sha256 "72cb9cac7bd24be5fb12a703391b8b9fb785f99d6d4a0de61c2811f5d8c63efe"
+  version "0.2.1"
+  sha256 "37e86b3ddbb0363907aeb7f85d192215267799c1a0b72b2e13f4b2141cb80992"
 
   url "https://github.com/Genie-Usman/ferroseal/releases/download/v#{version}/FerroSeal_#{version}_aarch64.dmg"
   name "FerroSeal"
