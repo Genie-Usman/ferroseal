@@ -30,8 +30,6 @@ pub struct EncryptRequest {
     pub is_sfx: bool,
     #[serde(default)]
     pub sfx_gui: bool,
-    #[serde(default)]
-    pub app_icon_path: Option<String>,
 }
 
 fn default_cipher() -> String {

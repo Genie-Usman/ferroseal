@@ -6,6 +6,7 @@ authors.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "FerroSeal virtual filesystem and seekable random-access decryption reader for .epkg containers"
 
 [dependencies]

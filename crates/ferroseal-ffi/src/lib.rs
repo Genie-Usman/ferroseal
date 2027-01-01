@@ -486,6 +486,49 @@ pub unsafe extern "C" fn epkg_decrypt_file(
     EpkgErrorCode::Ok
 }
 
+fn resolve_ffi_old_passphrase_provider(
+    in_str: &str,
+    pass: &str,
+) -> std::result::Result<PassphraseProvider, (EpkgErrorCode, String)> {
+    let peek_file = File::open(in_str).map_err(|e| {
+        (
+            EpkgErrorCode::ErrIo,
+            format!("Failed to open container file: {e}"),
+        )
+    })?;
+    let mut peek_reader = BufReader::new(peek_file);
+    let header = ContainerHeader::read_from(&mut peek_reader, None).map_err(|e| {
+        (
+            EpkgErrorCode::ErrInvalidParam,
+            format!("Failed to parse container header: {e}"),
+        )
+    })?;
+    let salt = if !header.wrapped_dek.is_empty() {
+        header.kdf_salt
+    } else if let Some(slot) = header
+        .recipients
+        .iter()
+        .find(|s| s.slot_type == ferroseal_core::format::SlotType::Passphrase)
+    {
+        slot.kdf_salt
+    } else {
+        header.kdf_salt
+    };
+    PassphraseProvider::new(
+        pass,
+        salt,
+        header.kdf_memory_kib,
+        header.kdf_iterations,
+        header.kdf_parallelism,
+    )
+    .map_err(|e| {
+        (
+            EpkgErrorCode::ErrCrypto,
+            format!("Failed to derive current KEK: {e}"),
+        )
+    })
+}
+
 /// Rotate the KEK of a container file without payload re-encryption ($\mathcal{O}(1)$ header-only rotation).
 ///
 /// # Safety
@@ -535,6 +578,21 @@ pub unsafe extern "C" fn epkg_rotate_file(
         }
     };
 
+    // Peek header first so passphrase providers created with `salt_ptr = NULL`
+    // can derive the exact KEK from the existing container's `kdf_salt` and KDF params.
+    let dynamic_old_provider: Option<PassphraseProvider> =
+        if let Some(ref pass) = (*old_provider).passphrase {
+            match resolve_ffi_old_passphrase_provider(in_str, pass) {
+                Ok(p) => Some(p),
+                Err((code, msg)) => {
+                    set_last_error(msg);
+                    return code;
+                }
+            }
+        } else {
+            None
+        };
+
     let rot_res = {
         let in_file = match File::open(in_str) {
             Ok(f) => f,
@@ -545,7 +603,10 @@ pub unsafe extern "C" fn epkg_rotate_file(
         };
         let mut reader = BufReader::new(in_file);
         let mut writer = BufWriter::new(temp_file.as_file_mut());
-        let old_kms = &*(*old_provider).inner;
+        let old_kms: &dyn ferroseal_local_kms::KmsProvider = match dynamic_old_provider.as_ref() {
+            Some(p) => p,
+            None => &*(*old_provider).inner,
+        };
         let new_kms = &*(*new_provider).inner;
         let res = ContainerRotator::rotate(&mut reader, &mut writer, old_kms, new_kms);
         if res.is_ok() {

@@ -20,6 +20,7 @@
 
 ### Non-Goals & Out of Scope
 - **Compromised host OS:** FerroSeal cannot defend against rootkits, keyloggers, or privileged memory inspection on an already compromised machine.
+- **SFX Ephemeral Disk Materialization:** Self-extracting launchers (`ferroseal-sfx` / `ferroseal-sfx-gui`) materialize the decrypted executable in an OS temporary directory (`%TEMP%/ferroseal_sfx_*` / `$TMPDIR/ferroseal_sfx_*`, `0o600`/`0o700` on Unix) so the OS loader can execute it. On exit, FerroSeal performs a best-effort zero-overwrite + `sync_all()` + unlink, which cannot guarantee physical erasure on copy-on-write filesystems (APFS/Btrfs/ZFS), wear-leveling SSDs, sudden power loss/`SIGKILL`, or against same-user processes reading temp files while the child is running. Passing `--passphrase` / `-p` on the command line also exposes credentials in process listings while starting.
 - **Metadata / traffic analysis:** File sizes, exact timestamps (if stored), and recipient slot counts are visible in container metadata.
 - **FIPS 140-3 Certification:** The `ferroseal_core::fips` module provides **Power-On Self-Tests (RFC 4231 / NIST Known-Answer Tests)** for regression and runtime integrity checks. It does **not** constitute CMVP / FIPS 140-3 laboratory certification.
 
@@ -28,7 +29,7 @@
 ## Unsafe Code Policy
 
 - Pure cryptographic and CLI crates (`ferroseal-crypto-agility`, `ferroseal-cli`, `ferroseal-wasm`, `ferroseal-fuse`, `ferroseal-kms-vault`) enforce `#![forbid(unsafe_code)]`.
-- Every remaining `unsafe` block is isolated to OS memory locking (`ferroseal-core/src/memory/locked.rs`), POSIX UID lookup (`ferroseal-local-kms/src/policy.rs`), the C-ABI boundary (`ferroseal-ffi`), or Win32 process launching (`ferroseal-sfx`), and requires an explicit `// SAFETY:` justification.
+- Every remaining `unsafe` block is isolated to OS memory locking (`ferroseal-core/src/memory/locked.rs` & `secret.rs`), POSIX UID lookup (`ferroseal-local-kms/src/policy.rs`), the C-ABI boundary (`ferroseal-ffi`), Win32 process/Job-Object launching (`ferroseal-sfx`), or the native Win32 dialog (`ferroseal-sfx-gui/src/win_ui.rs`), and requires an explicit `// SAFETY:` justification.
 
 ---
 

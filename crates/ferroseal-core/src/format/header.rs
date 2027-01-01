@@ -543,9 +543,13 @@ impl ContainerHeader {
     }
 }
 
+/// Maximum safe byte length for an extracted SFX filename (leaves ample room for OS temp dir prefix under Windows `MAX_PATH`).
+const MAX_SAFE_SFX_FILENAME_LEN: usize = 180;
+
 /// Check whether a candidate filename is safe for local extraction across Windows and Unix.
 fn is_safe_sfx_filename(name: &str) -> bool {
     if name.is_empty()
+        || name.len() > MAX_SAFE_SFX_FILENAME_LEN
         || name == "."
         || name == ".."
         || name.starts_with('.')
@@ -560,8 +564,8 @@ fn is_safe_sfx_filename(name: &str) -> bool {
     {
         return false;
     }
-    // Reject Windows reserved device names (with or without extension)
-    let stem = name.split('.').next().unwrap_or(name);
+    // Reject Windows reserved device names (with or without extension or trailing spaces before extension, e.g. "CON .exe")
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
     let upper = stem.to_ascii_uppercase();
     !matches!(
         upper.as_str(),
@@ -594,7 +598,7 @@ fn is_safe_sfx_filename(name: &str) -> bool {
 #[must_use]
 pub fn sanitize_sfx_filename(raw: &str) -> String {
     let trimmed = raw.trim_matches('\0').trim();
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed == ".." || trimmed == "." {
         return "payload.exe".to_string();
     }
     let base = std::path::Path::new(trimmed)
@@ -608,8 +612,17 @@ pub fn sanitize_sfx_filename(raw: &str) -> String {
     }
 }
 
+/// Floor a byte index down to the nearest valid UTF-8 char boundary (MSRV 1.83 compatible).
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut len = max_bytes.min(s.len());
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    len
+}
+
 /// Obfuscate/encrypt the 40-byte SFX trailer filename field using a key derived from the container salt.
-/// Preserves the file extension when truncating filenames longer than 40 bytes.
+/// Preserves the file extension and valid UTF-8 char boundaries when truncating filenames longer than 40 bytes.
 #[must_use]
 pub fn mask_sfx_filename(filename: &str, salt: &[u8; 16]) -> [u8; 40] {
     use sha2::{Digest, Sha256};
@@ -621,15 +634,17 @@ pub fn mask_sfx_filename(filename: &str, salt: &[u8; 16]) -> [u8; 40] {
         let ext = &filename.as_bytes()[dot_idx..];
         if ext.len() >= 2 && ext.len() <= 12 && dot_idx > 0 {
             let stem_budget = 40 - ext.len();
-            let stem_bytes = &bytes[..dot_idx];
-            let copy_stem = stem_bytes.len().min(stem_budget);
-            out[..copy_stem].copy_from_slice(&stem_bytes[..copy_stem]);
+            let stem_str = &filename[..dot_idx];
+            let copy_stem = floor_utf8_boundary(stem_str, stem_budget);
+            out[..copy_stem].copy_from_slice(&stem_str.as_bytes()[..copy_stem]);
             out[copy_stem..copy_stem + ext.len()].copy_from_slice(ext);
         } else {
-            out.copy_from_slice(&bytes[..40]);
+            let copy_len = floor_utf8_boundary(filename, 40);
+            out[..copy_len].copy_from_slice(&bytes[..copy_len]);
         }
     } else {
-        out.copy_from_slice(&bytes[..40]);
+        let copy_len = floor_utf8_boundary(filename, 40);
+        out[..copy_len].copy_from_slice(&bytes[..copy_len]);
     }
 
     let mut key = [0u8; 40];
@@ -886,10 +901,24 @@ mod tests {
         );
         assert!(unmasked.len() <= 40);
 
-        for bad in ["..", ".", "CON", "nul.exe", "COM1.txt", "../evil.exe"] {
+        for bad in [
+            "..",
+            ".",
+            "CON",
+            "CON .exe",
+            "nul.exe",
+            "NUL  .txt",
+            "COM1.txt",
+            "../evil.exe",
+        ] {
             let m = mask_sfx_filename(bad, &salt);
             assert_eq!(unmask_sfx_filename(&m, &salt), "payload.exe");
             assert_eq!(sanitize_sfx_filename(bad), "payload.exe");
         }
+
+        // Benign double-dot inside name is allowed; over-long (>180B) metadata name is rejected
+        assert_eq!(sanitize_sfx_filename("app..v2.exe"), "app..v2.exe");
+        let huge_name = format!("{}.exe", "a".repeat(220));
+        assert_eq!(sanitize_sfx_filename(&huge_name), "payload.exe");
     }
 }

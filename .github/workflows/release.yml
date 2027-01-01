@@ -113,6 +113,7 @@ jobs:
         run: |
           cargo build --release --locked -p ferroseal-sfx -p ferroseal-sfx-gui
           mkdir -p apps/ferroseal-desktop/src-tauri/sfx-stubs
+          rm -f apps/ferroseal-desktop/src-tauri/sfx-stubs/.gitkeep
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp target/release/ferroseal-sfx.exe apps/ferroseal-desktop/src-tauri/sfx-stubs/
             cp target/release/ferroseal-sfx-gui.exe apps/ferroseal-desktop/src-tauri/sfx-stubs/

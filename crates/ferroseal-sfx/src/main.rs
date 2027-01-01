@@ -7,7 +7,7 @@ use std::io::{stdin, stdout, IsTerminal, Write};
 use zeroize::Zeroizing;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
     let is_interactive = stdin().is_terminal();
 
     // 1. Discover embedded SFX payload (O(1) memory — header only)
@@ -21,13 +21,14 @@ fn main() {
         Err(e) => exit_with_error(&e, is_interactive),
     };
 
-    // 2. Authenticate Passkey / Private Identity Key
-    let (passphrase_arg, forwarded_args) = parse_passphrase_and_forward_args(&args[1..]);
+    // 2. Authenticate Passkey / Private Identity Key (zeroizes secret CLI args in-place)
+    let (passphrase_arg, forwarded_args) = parse_passphrase_and_forward_args(&mut args[1..]);
 
     let dek = match passphrase_arg {
         Some(pass) => {
             let spinner = create_spinner("Verifying passkey...");
             let res = payload.unlock_dek(&pass);
+            drop(pass);
             spinner.finish_and_clear();
             match res {
                 Ok(k) => k,
@@ -138,11 +139,14 @@ fn main() {
     ) {
         Ok(sb) => sb,
         Err(e) => {
+            drop(dek);
             pb.finish_and_clear();
             exit_with_error(&e, is_interactive);
         }
     };
 
+    // Explicitly zeroize DEK and release payload handles BEFORE executing child / exiting
+    drop(dek);
     drop(payload);
 
     pb.finish_and_clear();

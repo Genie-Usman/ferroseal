@@ -19,7 +19,6 @@ path = "src/main.rs"
 
 [features]
 default = []
-embed-sfx = []
 
 [dependencies]
 ferroseal-core = { workspace = true, default-features = true }
@@ -29,7 +28,7 @@ ferroseal-crypto-agility = { workspace = true, default-features = true }
 tauri = { version = "2.1", features = ["wry"] }
 tauri-plugin-dialog = "2.7"
 tauri-plugin-fs = "2.5"
-rfd = "0.16"
+rfd = "0.18"
 
 tokio = { workspace = true }
 serde = { workspace = true }

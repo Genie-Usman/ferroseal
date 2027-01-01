@@ -307,7 +307,6 @@
           threads: null,
           is_sfx: isSfx,
           sfx_gui: sfxGui,
-          app_icon_path: null,
         },
       });
       elements.encProgressFill.style.width = "100%";

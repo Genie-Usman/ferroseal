@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub type ProgressCallback = Arc<dyn Fn(ProgressEventPayload) + Send + Sync>;
 
@@ -53,8 +53,15 @@ pub async fn encrypt_file(
     });
 
     let cb_clone = Arc::clone(&progress_cb);
+    let resource_dir = app.path().resource_dir().ok();
     let result = tokio::task::spawn_blocking(move || {
-        execute_encryption_core(&j_id, &cancel_flag, request, Some(cb_clone))
+        execute_encryption_core_with_resources(
+            &j_id,
+            &cancel_flag,
+            request,
+            Some(cb_clone),
+            resource_dir.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("Task execution failed: {e}"))?;
@@ -102,6 +109,17 @@ pub fn execute_encryption_core(
     cancel_flag: &Arc<AtomicBool>,
     req: EncryptRequest,
     progress_cb: Option<ProgressCallback>,
+) -> Result<EncryptSummary, String> {
+    execute_encryption_core_with_resources(job_id, cancel_flag, req, progress_cb, None)
+}
+
+/// Core file encryption routine accepting an optional Tauri `resource_dir` for SFX stub resolution.
+pub fn execute_encryption_core_with_resources(
+    job_id: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    req: EncryptRequest,
+    progress_cb: Option<ProgressCallback>,
+    resource_dir: Option<&Path>,
 ) -> Result<EncryptSummary, String> {
     let in_path = PathBuf::from(&req.input_path);
     if !in_path.exists() || !in_path.is_file() {
@@ -159,10 +177,14 @@ pub fn execute_encryption_core(
             recipient_slots.push(slot);
             (wrapped, salt)
         } else {
-            (Vec::new(), [0u8; 16])
+            let mut salt = [0u8; 16];
+            OsRng.fill_bytes(&mut salt);
+            (Vec::new(), salt)
         }
     } else {
-        (Vec::new(), [0u8; 16])
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        (Vec::new(), salt)
     };
 
     // Wrap for Keyfile if supplied
@@ -223,16 +245,12 @@ pub fn execute_encryption_core(
     };
     header.set_compression(compression, req.compress_level);
 
-    // 4. Resolve Native SFX Stub if requested (Native GUI stub when `sfx_gui` is true, CLI stub otherwise)
-    let is_sfx_output = req.is_sfx
-        || out_path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-    let stub_bytes_opt = if is_sfx_output {
+    // 4. Resolve Native SFX Stub if explicitly requested via `req.is_sfx`
+    let stub_bytes_opt = if req.is_sfx {
         if let Some(orig_name) = in_path.file_name().and_then(|n| n.to_str()) {
             header.set_custom_metadata("sfx_filename", orig_name);
         }
-        Some(resolve_sfx_stub_bytes(req.sfx_gui)?)
+        Some(resolve_sfx_stub_bytes(req.sfx_gui, resource_dir)?)
     } else {
         None
     };
@@ -345,9 +363,9 @@ pub fn execute_encryption_core(
 
 /// Locate `ferroseal-sfx` (terminal) or `ferroseal-sfx-gui` (native GUI) stub binary.
 ///
-/// Always prefers bundled/installed release stubs (`sfx-stubs/` resource dir or `target/release/`)
-/// and only falls back to `target/debug/` during local development builds.
-fn resolve_sfx_stub_bytes(gui_mode: bool) -> Result<Vec<u8>, String> {
+/// Always prefers Tauri's resolved `resource_dir`, bundled/installed release stubs
+/// (`sfx-stubs/` or `target/release/`), and only falls back to `target/debug/` in dev builds.
+fn resolve_sfx_stub_bytes(gui_mode: bool, resource_dir: Option<&Path>) -> Result<Vec<u8>, String> {
     let bin_base = if gui_mode {
         "ferroseal-sfx-gui"
     } else {
@@ -360,34 +378,48 @@ fn resolve_sfx_stub_bytes(gui_mode: bool) -> Result<Vec<u8>, String> {
     };
 
     let mut candidates = Vec::new();
+    // 1. Official Tauri v2 resolved resource directory (Windows, macOS .app, Linux .deb/AppImage)
+    if let Some(res_dir) = resource_dir {
+        candidates.push(res_dir.join("sfx-stubs").join(&stub_name));
+        candidates.push(res_dir.join(&stub_name));
+    }
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        candidates.push(
+            PathBuf::from(appdir)
+                .join("usr/lib/FerroSeal/sfx-stubs")
+                .join(&stub_name),
+        );
+    }
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let is_debug_dir = dir
+            let is_dev_dir = dir
                 .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("debug"));
-            // 1. Bundled Tauri resource directories (Windows / macOS .app / Linux AppImage & .deb)
+                .is_some_and(|n| n.eq_ignore_ascii_case("debug") || n.eq_ignore_ascii_case("deps"));
+            // 2. Relative Tauri resource directories (for standalone/portable invocations)
             candidates.push(dir.join("sfx-stubs").join(&stub_name));
             candidates.push(dir.join("resources").join("sfx-stubs").join(&stub_name));
             candidates.push(dir.join("../Resources/sfx-stubs").join(&stub_name));
             candidates.push(dir.join("../lib/FerroSeal/sfx-stubs").join(&stub_name));
-            if !is_debug_dir {
+            if !is_dev_dir {
                 candidates.push(dir.join(&stub_name));
                 candidates.push(dir.join(format!("../{stub_name}")));
             }
         }
     }
 
-    // 2. Prefer stripped release builds in workspace
+    // 3. Prefer stripped release builds in workspace
     for prefix in ["", "../", "../../", "../../../"] {
         candidates.push(PathBuf::from(format!("{prefix}target/release/{stub_name}")));
     }
 
-    // 3. Fallback to debug builds only during local development
+    // 4. Fallback to debug builds only during local development
     #[cfg(debug_assertions)]
     {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join(&stub_name));
+                candidates.push(dir.join(format!("../{stub_name}")));
             }
         }
         for prefix in ["", "../", "../../", "../../../"] {
@@ -400,14 +432,6 @@ fn resolve_sfx_stub_bytes(gui_mode: bool) -> Result<Vec<u8>, String> {
             if let Ok(bytes) = std::fs::read(&candidate) {
                 return Ok(bytes);
             }
-        }
-    }
-
-    #[cfg(all(feature = "embed-sfx", windows))]
-    if !gui_mode {
-        const EMBEDDED_STUB: &[u8] = include_bytes!("../../../../target/release/ferroseal-sfx.exe");
-        if !EMBEDDED_STUB.is_empty() {
-            return Ok(EMBEDDED_STUB.to_vec());
         }
     }
 
@@ -516,13 +540,17 @@ pub fn execute_decryption_core(
 
     let out_path = req.output_path.map(PathBuf::from).unwrap_or_else(|| {
         if let Some((_, ref trailer)) = sfx_info {
-            let masked_name: [u8; 40] = trailer[16..56].try_into().unwrap_or([0u8; 40]);
-            let unmasked =
-                ferroseal_core::format::unmask_sfx_filename(&masked_name, &header.kdf_salt);
+            let resolved_name = header
+                .get_custom_metadata("sfx_filename")
+                .map(ferroseal_core::format::sanitize_sfx_filename)
+                .unwrap_or_else(|| {
+                    let masked_name: [u8; 40] = trailer[16..56].try_into().unwrap_or([0u8; 40]);
+                    ferroseal_core::format::unmask_sfx_filename(&masked_name, &header.kdf_salt)
+                });
             if let Some(parent) = in_path.parent() {
-                parent.join(format!("decrypted_{unmasked}"))
+                parent.join(format!("decrypted_{resolved_name}"))
             } else {
-                PathBuf::from(format!("decrypted_{unmasked}"))
+                PathBuf::from(format!("decrypted_{resolved_name}"))
             }
         } else {
             let mut p = in_path.clone();

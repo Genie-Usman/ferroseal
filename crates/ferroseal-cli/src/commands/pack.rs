@@ -263,9 +263,22 @@ fn resolve_stub_bytes(custom_stub: Option<&Path>, gui_mode: bool) -> Result<Vec<
     let bin_name = bin_base.to_string();
 
     let mut candidates = Vec::new();
-    // 1. Prefer release/installed stub next to current binary (skip if running from target/debug)
+    // 1. Prefer release/installed stub next to current binary AND its canonicalized target
+    //    (resolves Windows WinGet\Links symlinks to the real package extraction directory).
     if let Ok(current_exe) = std::env::current_exe() {
+        let mut exe_dirs = Vec::new();
         if let Some(dir) = current_exe.parent() {
+            exe_dirs.push(dir.to_path_buf());
+        }
+        if let Ok(canon) = current_exe.canonicalize() {
+            if let Some(dir) = canon.parent() {
+                let p = dir.to_path_buf();
+                if !exe_dirs.contains(&p) {
+                    exe_dirs.push(p);
+                }
+            }
+        }
+        for dir in exe_dirs {
             let is_debug_dir = dir
                 .file_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case("debug"));

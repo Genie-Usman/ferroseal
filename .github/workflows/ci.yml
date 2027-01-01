@@ -72,11 +72,16 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Build ferroseal-sfx and ferroseal-sfx-gui stubs for Desktop SFX tests
         run: cargo build -p ferroseal-sfx -p ferroseal-sfx-gui
+
+      - name: Run Clippy (Desktop)
+        run: cargo clippy -p ferroseal-desktop --all-targets -- -D warnings
 
       - name: Test ferroseal-desktop (ACL, Commands, UI Assets)
         run: cargo test -p ferroseal-desktop

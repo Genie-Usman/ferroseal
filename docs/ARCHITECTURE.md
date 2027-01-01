@@ -12,22 +12,22 @@ FerroSeal is structured as a modular Cargo workspace separating pure cryptograph
                        +-------------+-------------+
                                      |
           +--------------------------+--------------------------+
-          |                          |                          |
-          v                          v                          v
-+--------------------+   +----------------------+   +---------------------+
-| ferroseal-local-kms|   |    ferroseal-fuse    |   | ferroseal-kms-vault |
-| (Argon2id, Quorum, |   |    (Experimental:    |   |   (Experimental:    |
-|  Keyring, Rotate)  |   |    Seekable Reader)  |   |    Vault Transit)   |
-+---------+----------+   +----------------------+   +---------------------+
+          |                                                     |
+          v                                                     v
++--------------------+                               +----------------------+
+| ferroseal-local-kms|                               |    ferroseal-fuse    |
+| (Argon2id, Quorum, |                               |    (Experimental:    |
+|  Keyring, Rotate)  |                               |    Seekable Reader)  |
++---------+----------+                               +----------------------+
           |
-          +----------------------------------------------+
-          |                                              |
-          v                                              v
-+------------------------+                    +-------------------+
-|ferroseal-crypto-agility|                    |   ferroseal-ffi   |
-|  (X25519 + ML-KEM-768) |                    |  (C-ABI Library)  |
-+---------+--------------+                    +-------------------+
-          |
+          +---------------------------+-------------------------+
+          |                           |                         |
+          v                           v                         v
++------------------------+  +-------------------+   +---------------------+
+|ferroseal-crypto-agility|  |   ferroseal-ffi   |   | ferroseal-kms-vault |
+|  (X25519 + ML-KEM-768) |  |  (C-ABI Library)  |   |   (Experimental:    |
++---------+--------------+  +-------------------+   |    Vault Transit)   |
+          |                                         +---------------------+
           +------------------+-------------------+-------------------+
           |                  |                   |                   |
           v                  v                   v                   v
@@ -36,7 +36,7 @@ FerroSeal is structured as a modular Cargo workspace separating pure cryptograph
 | (CLI: `ferroseal`) | | (CLI Stub +  | | (wasm32 Browser | |  (Tauri v2 GUI)   |
 +--------------------+ |  SFX Runtime)| |   Playground)   | +-------------------+
                        +------+-------+ +-----------------+
-                              |
+                              |  (also depends on ferroseal-core)
                               v
                     +-------------------+
                     | ferroseal-sfx-gui |

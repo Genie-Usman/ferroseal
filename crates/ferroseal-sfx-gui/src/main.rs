@@ -16,8 +16,8 @@ use ferroseal_sfx::{parse_passphrase_and_forward_args, EphemeralSandbox, SfxPayl
 pub(crate) const MAX_ATTEMPTS: u32 = 5;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let (passphrase_arg, forwarded_args) = parse_passphrase_and_forward_args(&args[1..]);
+    let mut args: Vec<String> = std::env::args().collect();
+    let (passphrase_arg, forwarded_args) = parse_passphrase_and_forward_args(&mut args[1..]);
 
     // 1. Discover embedded SFX payload in O(1) memory (header only)
     let payload_opt = match SfxPayload::load_from_current_exe() {
@@ -30,7 +30,9 @@ fn main() {
 
     // 2. Non-interactive CLI override (--passphrase / -p) for automation & testing
     if let (Some(pass), Some(payload)) = (passphrase_arg, payload_opt.as_ref()) {
-        let Ok(dek) = payload.unlock_dek(&pass) else {
+        let dek_res = payload.unlock_dek(&pass);
+        drop(pass);
+        let Ok(dek) = dek_res else {
             eprintln!("Access Denied: Incorrect passkey provided via arguments.");
             std::process::exit(1);
         };
@@ -44,10 +46,13 @@ fn main() {
         ) {
             Ok(sb) => sb,
             Err(e) => {
+                drop(dek);
                 eprintln!("{e}");
                 std::process::exit(1);
             }
         };
+        // Zeroize DEK and release payload before spawning child / calling process::exit
+        drop(dek);
         drop(payload_opt);
         let exit_code = sandbox.execute_and_wait(&forwarded_args).unwrap_or(1);
         drop(sandbox);

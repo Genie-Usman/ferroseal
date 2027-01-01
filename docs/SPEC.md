@@ -83,8 +83,11 @@ To prevent nonce reuse, cross-file chunk splicing, chunk reordering, chunk dupli
 
 ## 5. Self-Extracting Archive Trailer (`ferroseal-sfx` & `ferroseal-sfx-gui`)
 
-When packed as a standalone self-extracting binary (`ferroseal pack` for terminal stub, or `ferroseal pack --gui` for the native Slint GUI stub):
+When packed as a standalone self-extracting binary (`ferroseal pack` for the terminal stub, or `ferroseal pack --gui` for the lightweight native OS GUI stub):
 - The standard `.epkg` container is appended directly after the compiled `ferroseal-sfx` or `ferroseal-sfx-gui` stub binary (no external installer compiler required).
-- A fixed 64-byte trailer (`SFX_TRAILER_LEN = 64`) containing `payload_offset (u64 LE)`, `payload_len (u64 LE)`, masked original filename (40B), and trailer magic `"EPKGSFX\0"` (8B) is written at EOF.
-- On launch, the shared `ferroseal-sfx` runtime validates `payload_offset + payload_len <= executable_size` before allocating or reading the container, preventing out-of-bounds reads or OOM allocation from malformed trailers, streams authenticated decryption into an isolated ephemeral sandbox, and zero-shreds the temporary file on exit.
+- The full original target filename is stored inside the authenticated header's `custom_metadata["sfx_filename"]` (covered by the HMAC-SHA256 `Header-MAC`) and sanitized on extraction (rejecting path separators, `.`/`..`, Windows reserved device names including trailing-space variants like `CON .exe`, and names > 180 bytes).
+- A fixed 64-byte trailer (`SFX_TRAILER_LEN = 64`) containing `payload_offset (u64 LE)`, `payload_len (u64 LE)`, masked original filename (40B), and trailer magic `"EPKGSFX\0"` (8B) is written at EOF:
+  - The 40-byte filename field truncates on UTF-8 boundaries while preserving file extensions (<= 12 bytes) and is XOR-masked with a 40-byte key derived from `SHA-256("EPKG_SFX_FILENAME_MASK_KEY_V1" || header.kdf_salt)`.
+- On launch, `find_sfx_trailer` checks exact EOF and scans backwards up to 1 MiB (supporting Authenticode / appended signatures), strictly enforcing `payload_len > 0 && payload_offset < file_len && payload_offset + payload_len == trailer_pos` before reading the header.
+- The `ferroseal-sfx` runtime keeps the executable file handle open, verifies the container `Header-MAC` upon DEK unwrap, streams authenticated decryption in `O(1)` memory into an isolated temporary directory (`0o600` -> `0o700` on Unix), and performs a best-effort zero-overwrite + `sync_all()` + unlink on exit.
 

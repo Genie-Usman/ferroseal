@@ -137,7 +137,7 @@ Package any application into a standalone `.exe` / binary with a **~1.26 MB** pu
 
 | Crate | Stability | Unsafe Code | Description |
 | :--- | :---: | :---: | :--- |
-| [`ferroseal-core`](crates/ferroseal-core) | **Core** | `memory/locked.rs` only (`mlock`/`VirtualLock`) | Streaming AEAD engine (sync/async/parallel), `.epkg` wire format, Zstd, package archives, KAT self-tests, Criterion benches, fuzz targets |
+| [`ferroseal-core`](crates/ferroseal-core) | **Core** | `memory/{locked,secret}.rs` (`mlock`/`VirtualLock`) | Streaming AEAD engine (sync/async/parallel), `.epkg` wire format, Zstd, package archives, KAT self-tests, Criterion benches, fuzz targets |
 | [`ferroseal-crypto-agility`](crates/ferroseal-crypto-agility) | **Core** | `#![forbid(unsafe_code)]` | Hybrid `X25519 + ML-KEM-768` post-quantum KEM, algorithm registry, security profiles |
 | [`ferroseal-local-kms`](crates/ferroseal-local-kms) | **Core** | `policy.rs` (`libc::getuid` on Unix) | Argon2id passphrase KDF, keyfiles, OS keyring, Shamir quorum, multi-recipient envelopes, header rotation |
 | [`ferroseal-cli`](crates/ferroseal-cli) | **Core** | `#![forbid(unsafe_code)]` | `ferroseal` command-line tool (`encrypt`, `decrypt`, `verify`, `inspect`, `rotate`, `keygen`, `quorum`, `pack`, `info`) |

@@ -64,7 +64,6 @@ fn test_desktop_encrypt_decrypt_passphrase() {
         threads: Some(2),
         is_sfx: false,
         sfx_gui: false,
-        app_icon_path: None,
     };
 
     let summary = execute_encryption_core(
@@ -137,7 +136,6 @@ fn test_desktop_multi_recipient_x25519() {
         threads: None,
         is_sfx: false,
         sfx_gui: false,
-        app_icon_path: None,
     };
 
     let summary = execute_encryption_core("job-3", &cancel_flag, req, None)
@@ -199,7 +197,6 @@ fn test_desktop_hybrid_pqc_ml_kem_768_roundtrip() {
         threads: None,
         is_sfx: false,
         sfx_gui: false,
-        app_icon_path: None,
     };
 
     let summary = execute_encryption_core("job-pq-1", &cancel_flag, req, None)
@@ -268,7 +265,6 @@ fn test_desktop_verify_rotate_and_quorum_workflows() {
             threads: Some(1),
             is_sfx: false,
             sfx_gui: false,
-            app_icon_path: None,
         },
         None,
     )
@@ -375,7 +371,6 @@ fn test_desktop_cancellation_and_cleanup() {
         threads: Some(1),
         is_sfx: false,
         sfx_gui: false,
-        app_icon_path: None,
     };
 
     let result = execute_encryption_core("job-cancel", &cancel_flag, req, Some(progress_cb));
@@ -413,7 +408,6 @@ fn test_desktop_sfx_packing() {
         threads: Some(2),
         is_sfx: true,
         sfx_gui: false,
-        app_icon_path: None,
     };
 
     let summary = execute_encryption_core("job-sfx", &cancel_flag, req, None)
@@ -434,18 +428,18 @@ fn test_desktop_sfx_packing() {
 }
 
 #[test]
-fn test_desktop_slint_gui_sfx_packing() {
+fn test_desktop_native_gui_sfx_packing() {
     let tmp = tempdir().expect("tempdir creation");
     let in_path = tmp.path().join("protected_gui_mock.exe");
     let out_path = tmp.path().join("protected_gui_launcher.exe");
 
-    std::fs::write(&in_path, b"MOCK_EXECUTABLE_FOR_SLINT_GUI_SFX").unwrap();
+    std::fs::write(&in_path, b"MOCK_EXECUTABLE_FOR_NATIVE_GUI_SFX").unwrap();
     let cancel_flag = Arc::new(AtomicBool::new(false));
 
     let req = EncryptRequest {
         input_path: in_path.to_str().unwrap().to_string(),
         output_path: Some(out_path.to_str().unwrap().to_string()),
-        passphrase: Some("SlintSfxPassword2026!".into()),
+        passphrase: Some("NativeSfxPassword2026!".into()),
         key_file_path: None,
         recipients: vec![],
         cipher: "Aes256Gcm".into(),
@@ -458,11 +452,10 @@ fn test_desktop_slint_gui_sfx_packing() {
         threads: Some(2),
         is_sfx: true,
         sfx_gui: true,
-        app_icon_path: None,
     };
 
     let summary = execute_encryption_core("job-sfx-gui", &cancel_flag, req, None)
-        .expect("Slint GUI SFX packing should succeed");
+        .expect("Native GUI SFX packing should succeed");
 
     assert!(out_path.exists());
     let sfx_len = std::fs::metadata(&out_path).unwrap().len();

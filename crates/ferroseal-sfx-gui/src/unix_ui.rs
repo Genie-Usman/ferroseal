@@ -1,21 +1,28 @@
 //! Lightweight native OS dialog launcher for macOS (`osascript`) and Linux (`zenity`/`kdialog`).
 //!
-//! Avoids heavy GUI runtimes so release SFX stubs stay ~1.5 MB and remain 100% MIT OR Apache-2.0.
+//! Avoids heavy GUI runtimes so release SFX stubs stay ~1.3 MB and remain 100% MIT OR Apache-2.0.
+//! Uses `on run argv` for AppleScript safety, `--no-markup` for Zenity Pango safety,
+//! `$DISPLAY`/`$WAYLAND_DISPLAY` detection, `Zeroizing` stdout buffers, and `rpassword`
+//! no-echo fallback on headless terminals.
 
 use crate::MAX_ATTEMPTS;
 use ferroseal_sfx::{EphemeralSandbox, SfxPayload};
 use std::process::Command;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(not(target_os = "macos"))]
+fn has_graphical_session() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
 
 pub(crate) fn show_error_box(message: &str) {
     #[cfg(target_os = "macos")]
     {
-        let escaped = message.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display alert \"FerroSeal — Error\" message \"{escaped}\" as critical buttons {{\"OK\"}}"
-        );
+        // Pass message via `argv` rather than string interpolation into AppleScript source
+        let script = "on run argv\ndisplay alert \"FerroSeal — Error\" message (item 1 of argv) as critical buttons {\"OK\"}\nend run";
         if Command::new("osascript")
-            .args(["-e", &script])
+            .args(["-e", script, "--", message])
             .status()
             .is_ok_and(|s| s.success())
         {
@@ -24,10 +31,11 @@ pub(crate) fn show_error_box(message: &str) {
     }
 
     #[cfg(not(target_os = "macos"))]
-    {
+    if has_graphical_session() {
         if Command::new("zenity")
             .args([
                 "--error",
+                "--no-markup",
                 "--title=FerroSeal — Error",
                 &format!("--text={message}"),
             ])
@@ -37,7 +45,7 @@ pub(crate) fn show_error_box(message: &str) {
             return;
         }
         if Command::new("kdialog")
-            .args(["--title", "FerroSeal — Error", "--error", message])
+            .args(["--title", "FerroSeal — Error", "--error", "--", message])
             .status()
             .is_ok_and(|s| s.success())
         {
@@ -48,68 +56,77 @@ pub(crate) fn show_error_box(message: &str) {
     eprintln!("FerroSeal SFX Error: {message}");
 }
 
-fn prompt_native_passkey(prompt_text: &str) -> Option<Zeroizing<String>> {
+/// Extract UTF-8 passkey from command stdout while zeroizing the raw `Vec<u8>` buffer in-place.
+fn extract_zeroized_stdout(mut stdout: Vec<u8>) -> Zeroizing<String> {
+    while stdout.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+        stdout.pop();
+    }
+    match String::from_utf8(stdout) {
+        Ok(s) => Zeroizing::new(s),
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            let lossy = Zeroizing::new(String::from_utf8_lossy(&raw).into_owned());
+            raw.zeroize();
+            lossy
+        }
+    }
+}
+
+fn prompt_native_passkey(prompt_text: &str, title_suffix: &str) -> Option<Zeroizing<String>> {
     #[cfg(target_os = "macos")]
     {
-        let escaped = prompt_text.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "text returned of (display dialog \"{escaped}\" with title \"FerroSeal — Unlock Protected Application\" default answer \"\" with hidden answer buttons {{\"Cancel\", \"Unlock\"}} default button \"Unlock\")"
-        );
-        if let Ok(output) = Command::new("osascript").args(["-e", &script]).output() {
+        let script = "on run argv\ntext returned of (display dialog (item 1 of argv) with title \"FerroSeal — Unlock Protected Application\" default answer \"\" with hidden answer buttons {\"Cancel\", \"Unlock\"} default button \"Unlock\")\nend run";
+        if let Ok(output) = Command::new("osascript")
+            .args(["-e", script, "--", prompt_text])
+            .output()
+        {
             if output.status.success() {
-                let raw = String::from_utf8_lossy(&output.stdout);
-                let pass = raw.trim_end_matches(['\r', '\n']).to_string();
-                return Some(Zeroizing::new(pass));
+                return Some(extract_zeroized_stdout(output.stdout));
             }
+            let mut raw = output.stdout;
+            raw.zeroize();
             return None;
         }
     }
 
     #[cfg(not(target_os = "macos"))]
-    {
+    if has_graphical_session() {
+        let title = if title_suffix.is_empty() {
+            "FerroSeal — Unlock Protected Application".to_string()
+        } else {
+            format!("FerroSeal — {title_suffix}")
+        };
         if let Ok(output) = Command::new("zenity")
-            .args([
-                "--password",
-                "--title=FerroSeal — Unlock Protected Application",
-            ])
+            .args(["--password", &format!("--title={title}")])
             .output()
         {
             if output.status.success() {
-                let raw = String::from_utf8_lossy(&output.stdout);
-                let pass = raw.trim_end_matches(['\r', '\n']).to_string();
-                return Some(Zeroizing::new(pass));
+                return Some(extract_zeroized_stdout(output.stdout));
             }
+            let mut raw = output.stdout;
+            raw.zeroize();
             return None;
         }
 
         if let Ok(output) = Command::new("kdialog")
-            .args([
-                "--title",
-                "FerroSeal — Unlock Protected Application",
-                "--password",
-                prompt_text,
-            ])
+            .args(["--title", &title, "--password", "--", prompt_text])
             .output()
         {
             if output.status.success() {
-                let raw = String::from_utf8_lossy(&output.stdout);
-                let pass = raw.trim_end_matches(['\r', '\n']).to_string();
-                return Some(Zeroizing::new(pass));
+                return Some(extract_zeroized_stdout(output.stdout));
             }
+            let mut raw = output.stdout;
+            raw.zeroize();
             return None;
         }
     }
 
-    // Headless / fallback prompt
-    eprintln!("FerroSeal — Unlock Protected Application ({prompt_text})");
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_ok() {
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-        if !trimmed.is_empty() {
-            return Some(Zeroizing::new(trimmed));
-        }
-    }
-    None
+    // Headless / no-GUI fallback: use no-echo terminal prompt (`rpassword`) into Zeroizing<String>
+    let _ = title_suffix;
+    let prompt_label = format!("FerroSeal ({prompt_text}): ");
+    rpassword::prompt_password(prompt_label)
+        .ok()
+        .map(Zeroizing::new)
 }
 
 pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, String)> {
@@ -124,34 +141,45 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
     let mut attempts = 0u32;
 
     while attempts < MAX_ATTEMPTS {
-        let prompt = if attempts == 0 {
-            format!(
-                "Enter passkey or private key to unlock this protected application ({size_mb:.2} MB):"
+        let (prompt, title_suffix) = if attempts == 0 {
+            (
+                format!(
+                    "Enter passkey or private key to unlock this protected application ({size_mb:.2} MB):"
+                ),
+                String::new(),
             )
         } else {
             let rem = MAX_ATTEMPTS.saturating_sub(attempts);
-            format!(
-                "Authentication failed ({rem} {} remaining). Enter passkey or private key:",
-                if rem == 1 { "attempt" } else { "attempts" }
+            let unit = if rem == 1 { "attempt" } else { "attempts" };
+            (
+                format!(
+                    "Authentication failed ({rem} {unit} remaining). Enter passkey or private key:"
+                ),
+                format!("Authentication Failed ({rem} {unit} left)"),
             )
         };
 
-        let pass = prompt_native_passkey(&prompt)?;
+        let pass = prompt_native_passkey(&prompt, &title_suffix)?;
         if pass.is_empty() {
             attempts += 1;
             continue;
         }
 
-        match payload.unlock_dek(&pass) {
+        let dek_res = payload.unlock_dek(&pass);
+        drop(pass);
+
+        match dek_res {
             Ok(dek) => {
                 let target_filename = payload.target_filename();
-                match EphemeralSandbox::decrypt_from_payload_into_sandbox(
+                let sb_res = EphemeralSandbox::decrypt_from_payload_into_sandbox(
                     &payload,
                     &dek,
                     &target_filename,
                     None,
                     |_, _| {},
-                ) {
+                );
+                drop(dek);
+                match sb_res {
                     Ok(sb) => return Some((sb, target_filename)),
                     Err(e) => {
                         show_error_box(&e);

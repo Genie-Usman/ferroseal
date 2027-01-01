@@ -70,7 +70,7 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             return crate::batch::decrypt_directory(
                 input_path,
                 &output_dir,
-                passphrase.as_deref(),
+                passphrase.as_deref().map(String::as_str),
                 identity.as_ref(),
                 shares_opt,
                 json_mode,
@@ -106,7 +106,7 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             // Step B: Unwrap DEK using available recipient key / passphrase
             let dek = unwrap_dek_from_header(
                 &unverified_header,
-                passphrase.as_deref(),
+                passphrase.as_deref().map(String::as_str),
                 identity.as_ref(),
                 shares_opt,
             )?;
@@ -116,15 +116,21 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                 Some(p) => p.clone(),
                 None => {
                     if let Some((_, ref trailer)) = sfx_info {
-                        let masked_name: [u8; 40] = trailer[16..56].try_into().unwrap_or([0u8; 40]);
-                        let unmasked = ferroseal_core::format::unmask_sfx_filename(
-                            &masked_name,
-                            &unverified_header.kdf_salt,
-                        );
+                        let resolved_name = unverified_header
+                            .get_custom_metadata("sfx_filename")
+                            .map(ferroseal_core::format::sanitize_sfx_filename)
+                            .unwrap_or_else(|| {
+                                let masked_name: [u8; 40] =
+                                    trailer[16..56].try_into().unwrap_or([0u8; 40]);
+                                ferroseal_core::format::unmask_sfx_filename(
+                                    &masked_name,
+                                    &unverified_header.kdf_salt,
+                                )
+                            });
                         if let Some(parent) = in_path.parent() {
-                            parent.join(format!("decrypted_{unmasked}"))
+                            parent.join(format!("decrypted_{resolved_name}"))
                         } else {
-                            PathBuf::from(format!("decrypted_{unmasked}"))
+                            PathBuf::from(format!("decrypted_{resolved_name}"))
                         }
                     } else if let Some(stripped) =
                         in_path.to_str().and_then(|s| s.strip_suffix(".epkg"))
@@ -180,7 +186,7 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
 
             let dek = unwrap_dek_from_header(
                 &unverified_header,
-                passphrase.as_deref(),
+                passphrase.as_deref().map(String::as_str),
                 identity.as_ref(),
                 shares_opt,
             )?;
@@ -211,7 +217,7 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
 
             let dek = unwrap_dek_from_header(
                 &unverified_header,
-                passphrase.as_deref(),
+                passphrase.as_deref().map(String::as_str),
                 identity.as_ref(),
                 shares_opt,
             )?;
@@ -268,26 +274,30 @@ fn resolve_passphrase(
     passphrase_arg: Option<&str>,
     env_var_arg: Option<&str>,
     key_file_arg: Option<&Path>,
-) -> Result<String> {
+) -> Result<zeroize::Zeroizing<String>> {
     if let Some(pass) = passphrase_arg {
-        return Ok(pass.to_string());
+        return Ok(zeroize::Zeroizing::new(pass.to_string()));
     }
 
     if let Some(var_name) = env_var_arg {
         let val = std::env::var(var_name)
             .with_context(|| format!("Environment variable '{var_name}' not found"))?;
-        return Ok(val);
+        return Ok(zeroize::Zeroizing::new(val));
     }
 
     if let Some(key_path) = key_file_arg {
-        let bytes = std::fs::read(key_path)
-            .with_context(|| format!("Failed to read key file: {:?}", key_path))?;
-        return Ok(hex::encode(bytes));
+        let bytes = zeroize::Zeroizing::new(
+            std::fs::read(key_path)
+                .with_context(|| format!("Failed to read key file: {:?}", key_path))?,
+        );
+        return Ok(zeroize::Zeroizing::new(hex::encode(&*bytes)));
     }
 
     if stdin().is_terminal() {
-        let prompt_pass = rpassword::prompt_password("Enter decryption passphrase: ")
-            .context("Failed to read passphrase from terminal")?;
+        let prompt_pass = zeroize::Zeroizing::new(
+            rpassword::prompt_password("Enter decryption passphrase: ")
+                .context("Failed to read passphrase from terminal")?,
+        );
         if prompt_pass.is_empty() {
             bail!("Passphrase cannot be empty");
         }

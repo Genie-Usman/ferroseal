@@ -32,9 +32,13 @@ pub fn execute(args: InspectArgs, json_mode: bool) -> Result<()> {
     let sfx_details = sfx_info.map(|(trailer_pos, trailer)| {
         let stub_len = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
         let payload_len = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
-        let masked_name: [u8; 40] = trailer[16..56].try_into().unwrap_or([0u8; 40]);
-        let unmasked_name =
-            ferroseal_core::format::unmask_sfx_filename(&masked_name, &header.kdf_salt);
+        let unmasked_name = header
+            .get_custom_metadata("sfx_filename")
+            .map(ferroseal_core::format::sanitize_sfx_filename)
+            .unwrap_or_else(|| {
+                let masked_name: [u8; 40] = trailer[16..56].try_into().unwrap_or([0u8; 40]);
+                ferroseal_core::format::unmask_sfx_filename(&masked_name, &header.kdf_salt)
+            });
         (stub_len, payload_len, unmasked_name, trailer_pos)
     });
 

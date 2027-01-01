@@ -6,6 +6,7 @@
 //! process execution with Windows Job Object binding, and zero-footprint file
 //! shredding on exit.
 
+use ferroseal_core::crypto::derive_header_mac_key;
 use ferroseal_core::format::{
     find_sfx_trailer, sanitize_sfx_filename, unmask_sfx_filename, ContainerHeader,
 };
@@ -13,21 +14,23 @@ use ferroseal_core::memory::SecretKey;
 use ferroseal_core::stream::SyncDecryptor;
 use ferroseal_crypto_agility::{parse_hybrid_secret_key, unwrap_from_header_with_hybrid};
 use ferroseal_local_kms::{parse_secret_key, MultiRecipientEnvelope};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Authenticated header metadata key storing the full original SFX target filename.
 pub const SFX_METADATA_FILENAME_KEY: &str = "sfx_filename";
 
 /// Discovered and bounds-validated SFX payload embedded inside an executable.
 ///
-/// Holds only the parsed header and byte offsets (never loads the entire encrypted
-/// payload into RAM), preserving `O(1)` streaming memory usage even for multi-GB payloads.
+/// Holds only the parsed header, retained open file handle (avoiding path-reopen TOCTOU),
+/// and byte offsets — preserving `O(1)` streaming memory usage even for multi-GB payloads.
 pub struct SfxPayload {
+    /// Retained open handle to the executable containing the embedded `.epkg` container.
+    exe_file: File,
     /// Path to the executable containing the embedded `.epkg` container.
     pub exe_path: PathBuf,
     /// Total executable size in bytes.
@@ -38,7 +41,7 @@ pub struct SfxPayload {
     pub payload_len: u64,
     /// Masked 40-byte original filename from the 64-byte SFX trailer.
     pub masked_filename: [u8; 40],
-    /// Parsed (unverified) container header for metadata display & key unwrapping.
+    /// Parsed container header for metadata display & key unwrapping.
     pub header: ContainerHeader,
 }
 
@@ -95,11 +98,14 @@ impl SfxPayload {
         file.seek(SeekFrom::Start(payload_offset))
             .map_err(|e| format!("Failed to seek to payload: {e}"))?;
 
-        let mut header_reader = BufReader::new(file.take(payload_len));
-        let header = ContainerHeader::read_from(&mut header_reader, None)
-            .map_err(|e| format!("Corrupted container header: {e}"))?;
+        let header = {
+            let mut header_reader = BufReader::new((&file).take(payload_len));
+            ContainerHeader::read_from(&mut header_reader, None)
+                .map_err(|e| format!("Corrupted container header: {e}"))?
+        };
 
         Ok(Some(Self {
+            exe_file: file,
             exe_path: exe_path.to_path_buf(),
             file_len,
             payload_offset,
@@ -124,28 +130,51 @@ impl SfxPayload {
     }
 
     /// Attempt to unwrap the container DEK using a passkey or private identity key
-    /// (`epkg-sec:...` for X25519 or `epkg-pq-sec:...` for Hybrid ML-KEM-768).
+    /// (`epkg-sec:...` for X25519 or `epkg-pq-sec:...` for Hybrid ML-KEM-768),
+    /// and immediately verify the container `Header-MAC` before returning the DEK.
     ///
     /// # Errors
-    /// Returns an authentication failure message if credentials do not match any slot.
+    /// Returns an authentication failure message if credentials do not match any slot
+    /// or the Header-MAC verification fails.
     pub fn unlock_dek(&self, credential: &str) -> Result<SecretKey, String> {
         let trimmed = credential.trim();
-        if trimmed.starts_with("epkg-pq-sec:") {
+        let dek = if trimmed.starts_with("epkg-pq-sec:") {
             let pq_sk = parse_hybrid_secret_key(trimmed)
                 .map_err(|e| format!("Invalid Hybrid PQ private key: {e}"))?;
-            return unwrap_from_header_with_hybrid(&self.header, &pq_sk).map_err(|_| {
-                "Access Denied: Private key does not match any Hybrid PQC slot.".into()
-            });
-        }
-        if trimmed.starts_with("epkg-sec:") {
+            unwrap_from_header_with_hybrid(&self.header, &pq_sk).map_err(|_| {
+                "Access Denied: Private key does not match any Hybrid PQC slot.".to_string()
+            })?
+        } else if trimmed.starts_with("epkg-sec:") {
             let sk = parse_secret_key(trimmed)
                 .map_err(|e| format!("Invalid X25519 private key: {e}"))?;
-            return MultiRecipientEnvelope::unwrap_from_header(&self.header, None, Some(&sk), None)
-                .map_err(|_| "Access Denied: Private key does not match any X25519 slot.".into());
-        }
+            MultiRecipientEnvelope::unwrap_from_header(&self.header, None, Some(&sk), None)
+                .map_err(|_| {
+                    "Access Denied: Private key does not match any X25519 slot.".to_string()
+                })?
+        } else {
+            MultiRecipientEnvelope::unwrap_from_header(&self.header, Some(credential), None, None)
+                .map_err(|_| {
+                    "Access Denied: Incorrect passkey or corrupted container.".to_string()
+                })?
+        };
 
-        MultiRecipientEnvelope::unwrap_from_header(&self.header, Some(credential), None, None)
-            .map_err(|_| "Access Denied: Incorrect passkey or corrupted container.".into())
+        // Fail closed immediately on tampered header / custom_metadata before callers
+        // read `target_filename()` or create sandbox files.
+        let mac_key = derive_header_mac_key(&dek);
+        let mut verify_file = self
+            .exe_file
+            .try_clone()
+            .or_else(|_| File::open(&self.exe_path))
+            .map_err(|e| format!("Failed to access executable for Header-MAC check: {e}"))?;
+        verify_file
+            .seek(SeekFrom::Start(self.payload_offset))
+            .map_err(|e| format!("Failed to seek payload for Header-MAC check: {e}"))?;
+        let mut verify_reader = BufReader::new(verify_file.take(self.payload_len));
+        ContainerHeader::read_from(&mut verify_reader, Some(&mac_key)).map_err(|_| {
+            "Access Denied: Container header authentication (Header-MAC) failed.".to_string()
+        })?;
+
+        Ok(dek)
     }
 }
 
@@ -198,8 +227,11 @@ impl EphemeralSandbox {
     where
         F: FnMut(u64, u64),
     {
-        let mut in_file = File::open(&payload.exe_path)
-            .map_err(|e| format!("Failed to reopen executable payload: {e}"))?;
+        let mut in_file = payload
+            .exe_file
+            .try_clone()
+            .or_else(|_| File::open(&payload.exe_path))
+            .map_err(|e| format!("Failed to access executable payload: {e}"))?;
         in_file
             .seek(SeekFrom::Start(payload.payload_offset))
             .map_err(|e| format!("Failed to seek to embedded payload: {e}"))?;
@@ -239,8 +271,17 @@ impl EphemeralSandbox {
         let safe_name = sanitize_sfx_filename(target_filename);
         let target_path = temp_dir.path().join(&safe_name);
 
-        let out_file = File::create(&target_path)
-            .map_err(|e| format!("Failed to create sandbox payload file: {e}"))?;
+        let out_file = {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&target_path)
+                .map_err(|e| format!("Failed to create sandbox payload file: {e}"))?
+        };
         let mut writer = BufWriter::new(out_file);
 
         let mut progress_reader = ProgressReader {
@@ -265,7 +306,8 @@ impl EphemeralSandbox {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Failed to set sandbox executable permissions: {e}"))?;
         }
 
         Ok(Self {
@@ -306,10 +348,11 @@ impl Drop for EphemeralSandbox {
     }
 }
 
-/// Parse optional `--passphrase` / `-p` flag from launcher arguments and return remaining forwarded args.
+/// Parse optional `--passphrase` / `-p` flag from launcher arguments, zeroizing
+/// the secret argument strings in-place and returning remaining forwarded args.
 #[must_use]
 pub fn parse_passphrase_and_forward_args(
-    args: &[String],
+    args: &mut [String],
 ) -> (Option<Zeroizing<String>>, Vec<String>) {
     let mut pass = None;
     let mut forwarded = Vec::new();
@@ -317,10 +360,12 @@ pub fn parse_passphrase_and_forward_args(
 
     while i < args.len() {
         if (args[i] == "--passphrase" || args[i] == "-p") && i + 1 < args.len() {
-            pass = Some(Zeroizing::new(args[i + 1].clone()));
+            pass = Some(Zeroizing::new(std::mem::take(&mut args[i + 1])));
+            args[i].zeroize();
             i += 2;
         } else if let Some(val) = args[i].strip_prefix("--passphrase=") {
             pass = Some(Zeroizing::new(val.to_string()));
+            args[i].zeroize();
             i += 1;
         } else {
             forwarded.push(args[i].clone());
@@ -331,21 +376,23 @@ pub fn parse_passphrase_and_forward_args(
     (pass, forwarded)
 }
 
-/// Overwrite a file with zeros and remove it from disk.
+/// Best-effort overwrite of a file with zeros + `sync_all()` before unlinking from disk.
 pub fn secure_shred_file(path: &Path) {
-    if let Ok(mut f) = File::options().write(true).open(path) {
+    if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
         if let Ok(meta) = f.metadata() {
-            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-            let zeros = vec![0u8; len.min(1024 * 1024)];
-            let mut written = 0;
+            let len: u64 = meta.len();
+            let buf_len = usize::try_from(len.min(1024 * 1024)).unwrap_or(1024 * 1024);
+            let zeros = vec![0u8; buf_len];
+            let mut written: u64 = 0;
             while written < len {
-                let to_write = (len - written).min(zeros.len());
-                if f.write_all(&zeros[..to_write]).is_err() {
+                let remaining = len - written;
+                let to_write = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(0);
+                if to_write == 0 || f.write_all(&zeros[..to_write]).is_err() {
                     break;
                 }
-                written += to_write;
+                written += to_write as u64;
             }
-            let _ = f.flush();
+            let _ = f.sync_all();
         }
     }
     let _ = std::fs::remove_file(path);
@@ -512,10 +559,11 @@ fn execute_target_process(
             let status = child.wait()?;
             Ok(status.code().unwrap_or(0))
         }
-        Err(e) if matches!(e.raw_os_error(), Some(740 | 4551 | 4556)) => {
-            spawn_shellexecute("runas")
-        }
-        Err(_) => spawn_shellexecute("open").or_else(|_| spawn_shellexecute("runas")),
+        // Elevation required (ERROR_ELEVATION_REQUIRED = 740) -> invoke UAC "runas" explicitly
+        Err(e) if matches!(e.raw_os_error(), Some(740)) => spawn_shellexecute("runas"),
+        // Non-PE documents/associations -> try ShellExecuteEx "open" without auto-escalating to Admin
+        Err(e) if matches!(e.raw_os_error(), Some(193 | 216 | 1155)) => spawn_shellexecute("open"),
+        Err(e) => Err(e),
     }
 }
 
@@ -735,14 +783,15 @@ mod tests {
 
         assert!(SfxPayload::load_from_path(&crafted).unwrap().is_none());
 
-        let args = vec![
+        let mut args = vec![
             "--passphrase".to_string(),
             "secret".to_string(),
             "--flag".to_string(),
             "val".to_string(),
         ];
-        let (pass, fwd) = parse_passphrase_and_forward_args(&args);
+        let (pass, fwd) = parse_passphrase_and_forward_args(&mut args);
         assert_eq!(pass.as_deref().map(String::as_str), Some("secret"));
+        assert!(args[1].is_empty(), "secret arg must be zeroized/taken");
         assert_eq!(fwd, vec!["--flag", "val"]);
     }
 }

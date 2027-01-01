@@ -121,8 +121,13 @@ impl SyncVerifier {
 
         // Reject trailing unauthenticated bytes appended after the authenticated FINAL frame
         let mut trailing = [0u8; 1];
-        if reader.read(&mut trailing)? != 0 {
-            return Err(CoreError::AuthFailure);
+        loop {
+            match reader.read(&mut trailing) {
+                Ok(0) => break,
+                Ok(_) => return Err(CoreError::AuthFailure),
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(CoreError::Io(e)),
+            }
         }
 
         Ok(VerificationReport {
@@ -173,16 +178,18 @@ impl ParallelStreamVerifier {
         let queue_cap = cfg.channel_capacity.max(num_workers * 2);
         let max_frame_len = (header.chunk_size as usize) + 64;
 
-        let (job_tx, job_rx) = bounded::<VerifyJob>(queue_cap);
-        let (res_tx, res_rx) = bounded::<Result<VerifiedChunk>>(queue_cap);
-
         std::thread::scope(|scope| -> Result<VerificationReport> {
-            let producer_job_tx = job_tx;
+            // Keep channels strictly inside `thread::scope` and drop receivers before the
+            // scope closes so early errors from `sequencer_loop` immediately unblock
+            // worker and producer sends (preventing channel-full deadlocks).
+            let (job_tx, job_rx) = bounded::<VerifyJob>(queue_cap);
+            let (res_tx, res_rx) = bounded::<Result<VerifiedChunk>>(queue_cap);
+
             let producer_res_tx = res_tx.clone();
 
             // 1. Producer Thread: stream chunk frames
             scope.spawn(move || {
-                if let Err(e) = Self::producer_loop(reader, &producer_job_tx, max_frame_len) {
+                if let Err(e) = Self::producer_loop(reader, &job_tx, max_frame_len) {
                     let _ = producer_res_tx.send(Err(e));
                 }
             });
@@ -210,10 +217,16 @@ impl ParallelStreamVerifier {
                 });
             }
 
+            // Drop the main thread's copies so closing workers unblocks producer cleanly
+            drop(job_rx);
             drop(res_tx);
 
             // 3. Sequencer Loop on current thread
-            Self::sequencer_loop(&res_rx, &header)
+            let report = Self::sequencer_loop(&res_rx, &header);
+            // Explicitly drop `res_rx` BEFORE scope joins producer/workers so any error
+            // immediately closes `res_tx` and tears down background threads without deadlock.
+            drop(res_rx);
+            report
         })
     }
 
@@ -226,16 +239,24 @@ impl ParallelStreamVerifier {
         let mut chunk_index: u64 = 0;
 
         loop {
-            // Read the first byte separately so 1..=3 trailing garbage bytes are never
-            // mistaken for a clean EOF after CHUNK_FLAG_FINAL.
-            match reader.read(&mut len_bytes[..1]) {
-                Ok(0) => break,
-                Ok(_) => {
-                    reader
-                        .read_exact(&mut len_bytes[1..])
-                        .map_err(|_| CoreError::AuthFailure)?;
+            // Read the first byte separately (retrying on EINTR) so 1..=3 trailing
+            // garbage bytes are never mistaken for a clean EOF after CHUNK_FLAG_FINAL.
+            let first = loop {
+                match reader.read(&mut len_bytes[..1]) {
+                    Ok(n) => break n,
+                    Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(CoreError::Io(e)),
                 }
-                Err(e) => return Err(CoreError::Io(e)),
+            };
+            if first == 0 {
+                break;
+            }
+            if let Err(e) = reader.read_exact(&mut len_bytes[1..]) {
+                return if e.kind() == ErrorKind::UnexpectedEof {
+                    Err(CoreError::AuthFailure)
+                } else {
+                    Err(CoreError::Io(e))
+                };
             }
 
             let frame_len = u32::from_be_bytes(len_bytes) as usize;
@@ -548,5 +569,42 @@ mod tests {
                 "ParallelStreamVerifier must reject {extra_len} trailing unauthenticated byte(s)"
             );
         }
+    }
+
+    #[test]
+    fn test_parallel_verify_multi_chunk_early_error_does_not_deadlock() {
+        let dek = SecretKey::generate();
+        let chunk_size = 4 * 1024;
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            chunk_size,
+            dek.as_bytes().to_vec(),
+            [0x99; 16],
+            64 * 1024,
+            3,
+            4,
+        );
+
+        // 48 chunks — far larger than queue_cap=4 so a leaked channel receiver would deadlock
+        let plaintext = vec![0x5Au8; (chunk_size as usize) * 48];
+        let mut encrypted = Vec::new();
+        SyncEncryptor::encrypt(
+            &mut Cursor::new(&plaintext),
+            &mut encrypted,
+            &dek,
+            &mut header,
+        )
+        .unwrap();
+
+        // Corrupt chunk 1 near the start of the ciphertext stream
+        let tamper_pos = encrypted.len() / 24;
+        encrypted[tamper_pos] ^= 0xFF;
+
+        let cfg = ParallelConfig {
+            num_workers: 2,
+            channel_capacity: 4,
+        };
+        let res = ParallelStreamVerifier::verify(&mut Cursor::new(&encrypted), &dek, Some(cfg));
+        assert!(res.is_err());
     }
 }

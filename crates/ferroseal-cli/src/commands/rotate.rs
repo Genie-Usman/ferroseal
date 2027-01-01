@@ -33,9 +33,12 @@ pub fn execute(args: RotateArgs, json_mode: bool, quiet_mode: bool) -> Result<()
         "Enter CURRENT container passphrase: ",
     )?;
 
-    // 3. Resolve New Provider
-    let new_provider =
-        resolve_new_provider(args.new_passphrase.as_deref(), args.new_key_file.as_deref())?;
+    // 3. Resolve New Provider (preserving original KDF strength)
+    let new_provider = resolve_new_provider(
+        args.new_passphrase.as_deref(),
+        args.new_key_file.as_deref(),
+        &unverified_header,
+    )?;
 
     // 4. Perform Header-Only Key Rotation via atomic sibling NamedTempFile
     // (safe even when output_path resolves to input_path, and auto-cleans on error)
@@ -104,9 +107,21 @@ fn resolve_provider(
         bail!("Old credential required. Specify --old-passphrase or --old-key-file.");
     });
 
+    let kdf_salt = if !header.wrapped_dek.is_empty() {
+        header.kdf_salt
+    } else if let Some(slot) = header
+        .recipients
+        .iter()
+        .find(|s| s.slot_type == ferroseal_core::format::SlotType::Passphrase)
+    {
+        slot.kdf_salt
+    } else {
+        header.kdf_salt
+    };
+
     let provider = PassphraseProvider::new(
         &pass,
-        header.kdf_salt,
+        kdf_salt,
         header.kdf_memory_kib,
         header.kdf_iterations,
         header.kdf_parallelism,
@@ -117,19 +132,29 @@ fn resolve_provider(
 fn resolve_new_provider(
     passphrase_opt: Option<&str>,
     keyfile_opt: Option<&Path>,
+    header: &ContainerHeader,
 ) -> Result<Box<dyn KmsProvider>> {
     let pass = Zeroizing::new(if let Some(kf_path) = keyfile_opt {
         let bytes = Zeroizing::new(
             std::fs::read(kf_path)
                 .with_context(|| format!("Failed to read key file: {:?}", kf_path))?,
         );
+        if bytes.is_empty() {
+            bail!("New key file cannot be empty");
+        }
         hex::encode(&*bytes)
     } else if let Some(p) = passphrase_opt {
+        if p.is_empty() {
+            bail!("New passphrase cannot be empty");
+        }
         p.to_string()
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         let p1 = Zeroizing::new(rpassword::prompt_password(
             "Enter NEW container passphrase: ",
         )?);
+        if p1.is_empty() {
+            bail!("New passphrase cannot be empty");
+        }
         let p2 = Zeroizing::new(rpassword::prompt_password(
             "Confirm NEW container passphrase: ",
         )?);
@@ -141,11 +166,18 @@ fn resolve_new_provider(
         bail!("New credential required. Specify --new-passphrase or --new-key-file.");
     });
 
-    let provider = PassphraseProvider::new_with_fresh_salt(
-        &pass,
-        ferroseal_local_kms::argon::DEFAULT_MEMORY_KIB,
-        ferroseal_local_kms::argon::DEFAULT_ITERATIONS,
-        ferroseal_local_kms::argon::DEFAULT_PARALLELISM,
-    )?;
+    // Preserve the original container's Argon2id cost (never silently downgrade stronger headers)
+    let mem_kib = header
+        .kdf_memory_kib
+        .max(ferroseal_local_kms::argon::DEFAULT_MEMORY_KIB);
+    let iterations = header
+        .kdf_iterations
+        .max(ferroseal_local_kms::argon::DEFAULT_ITERATIONS);
+    let parallelism = header
+        .kdf_parallelism
+        .max(ferroseal_local_kms::argon::DEFAULT_PARALLELISM);
+
+    let provider =
+        PassphraseProvider::new_with_fresh_salt(&pass, mem_kib, iterations, parallelism)?;
     Ok(Box::new(provider))
 }

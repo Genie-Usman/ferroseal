@@ -236,32 +236,38 @@ fn resolve_passphrase(
     passphrase_arg: Option<&str>,
     env_var_arg: Option<&str>,
     key_file_arg: Option<&Path>,
-) -> Result<String> {
+) -> Result<zeroize::Zeroizing<String>> {
     if let Some(pass) = passphrase_arg {
-        return Ok(pass.to_string());
+        return Ok(zeroize::Zeroizing::new(pass.to_string()));
     }
 
     if let Some(var_name) = env_var_arg {
         let val = std::env::var(var_name)
             .with_context(|| format!("Environment variable '{var_name}' not found"))?;
-        return Ok(val);
+        return Ok(zeroize::Zeroizing::new(val));
     }
 
     if let Some(key_path) = key_file_arg {
-        let bytes = std::fs::read(key_path)
-            .with_context(|| format!("Failed to read key file: {:?}", key_path))?;
-        return Ok(hex::encode(bytes));
+        let bytes = zeroize::Zeroizing::new(
+            std::fs::read(key_path)
+                .with_context(|| format!("Failed to read key file: {:?}", key_path))?,
+        );
+        return Ok(zeroize::Zeroizing::new(hex::encode(&*bytes)));
     }
 
     if stdin().is_terminal() {
-        let prompt_pass = rpassword::prompt_password("Enter package encryption passphrase: ")
-            .context("Failed to read passphrase from terminal")?;
+        let prompt_pass = zeroize::Zeroizing::new(
+            rpassword::prompt_password("Enter package encryption passphrase: ")
+                .context("Failed to read passphrase from terminal")?,
+        );
         if prompt_pass.is_empty() {
             bail!("Passphrase cannot be empty");
         }
-        let confirm_pass = rpassword::prompt_password("Confirm package encryption passphrase: ")
-            .context("Failed to read passphrase confirmation")?;
-        if prompt_pass != confirm_pass {
+        let confirm_pass = zeroize::Zeroizing::new(
+            rpassword::prompt_password("Confirm package encryption passphrase: ")
+                .context("Failed to read passphrase confirmation")?,
+        );
+        if *prompt_pass != *confirm_pass {
             bail!("Passphrase confirmation does not match");
         }
         return Ok(prompt_pass);

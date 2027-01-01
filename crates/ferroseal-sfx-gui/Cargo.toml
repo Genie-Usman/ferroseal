@@ -29,6 +29,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(not(windows))'.dependencies]
+rpassword = "7.3"
+
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 

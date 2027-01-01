@@ -126,18 +126,46 @@ fn test_c_abi_file_encrypt_decrypt_and_rotate() {
         );
         assert!(enc_path.exists());
 
-        // 2. Rotate File (Zero chunk re-encryption)
+        // 2. Rotate File using a fresh salt_ptr=NULL old_provider handle (real pre-existing file workflow)
+        let mut fresh_old_prov: *mut EpkgKeyProvider = ptr::null_mut();
         assert_eq!(
-            epkg_rotate_file(enc_c.as_ptr(), rotated_c.as_ptr(), prov1, prov2),
+            epkg_passphrase_provider_create(
+                pass1.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                1024,
+                1,
+                1,
+                &mut fresh_old_prov
+            ),
+            EpkgErrorCode::Ok
+        );
+        assert_eq!(
+            epkg_rotate_file(enc_c.as_ptr(), rotated_c.as_ptr(), fresh_old_prov, prov2),
             EpkgErrorCode::Ok
         );
         assert!(rotated_path.exists());
+        epkg_provider_free(fresh_old_prov);
 
-        // 3. Decrypt Rotated File
+        // 3. Decrypt Rotated File with a fresh salt_ptr=NULL new_provider handle
+        let mut fresh_new_prov: *mut EpkgKeyProvider = ptr::null_mut();
         assert_eq!(
-            epkg_decrypt_file(rotated_c.as_ptr(), dec_c.as_ptr(), prov2),
+            epkg_passphrase_provider_create(
+                pass2.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                1024,
+                1,
+                1,
+                &mut fresh_new_prov
+            ),
             EpkgErrorCode::Ok
         );
+        assert_eq!(
+            epkg_decrypt_file(rotated_c.as_ptr(), dec_c.as_ptr(), fresh_new_prov),
+            EpkgErrorCode::Ok
+        );
+        epkg_provider_free(fresh_new_prov);
 
         let decrypted = std::fs::read(&dec_path).unwrap();
         assert_eq!(decrypted, payload);
