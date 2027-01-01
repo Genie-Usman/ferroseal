@@ -27,8 +27,5 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
 ] }
 
-[target.'cfg(windows)'.build-dependencies]
-winres = "0.1"
-
 [lints]
 workspace = true
