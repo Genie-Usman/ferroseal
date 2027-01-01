@@ -136,9 +136,7 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
             )
         };
 
-        let Some(pass) = prompt_native_passkey(&prompt) else {
-            return None;
-        };
+        let pass = prompt_native_passkey(&prompt)?;
         if pass.is_empty() {
             attempts += 1;
             continue;
