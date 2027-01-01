@@ -10,9 +10,11 @@ use epkg_core::error::{CoreError, Result};
 use epkg_core::format::{ContainerHeader, RecipientSlot, SlotType};
 use epkg_core::memory::SecretKey;
 use hmac::{Hmac, Mac};
+use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -98,8 +100,7 @@ impl MultiRecipientEnvelope {
     /// Generate a fresh X25519 keypair for recipient encryption.
     #[must_use]
     pub fn generate_x25519_keypair() -> ([u8; 32], [u8; 32]) {
-        let mut rng = rand::thread_rng();
-        let sk = X25519StaticSecret::random_from_rng(&mut rng);
+        let sk = X25519StaticSecret::random_from_rng(OsRng);
         let pk = X25519PublicKey::from(&sk);
         (sk.to_bytes(), *pk.as_bytes())
     }
@@ -113,8 +114,7 @@ impl MultiRecipientEnvelope {
         dek: &SecretKey,
         recipient_pk_bytes: &[u8; 32],
     ) -> Result<RecipientSlot> {
-        let mut rng = rand::thread_rng();
-        let eph_sk = X25519StaticSecret::random_from_rng(&mut rng);
+        let eph_sk = X25519StaticSecret::random_from_rng(OsRng);
         let eph_pk = X25519PublicKey::from(&eph_sk);
 
         let recipient_pk = X25519PublicKey::from(*recipient_pk_bytes);
@@ -176,16 +176,16 @@ impl MultiRecipientEnvelope {
         let kek = Self::derive_hkdf_kek(ss.as_bytes(), &salt, X25519_SLOT_INFO)?;
 
         let cipher = create_cipher(CipherSuite::Aes256Gcm, &kek);
-        let mut buffer = slot.wrapped_dek.clone();
+        let mut buffer = Zeroizing::new(slot.wrapped_dek.clone());
         cipher.decrypt(&X25519_SLOT_NONCE, X25519_SLOT_AAD, &mut buffer)?;
 
         if buffer.len() != 32 {
             return Err(CoreError::AuthFailure);
         }
 
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&buffer);
-        Ok(SecretKey::new(key))
+        Ok(SecretKey::new(*key))
     }
 
     /// Wrap a single DEK into a `RecipientSlot` for a passphrase using Argon2id.
@@ -200,7 +200,7 @@ impl MultiRecipientEnvelope {
         parallelism: u32,
     ) -> Result<RecipientSlot> {
         let mut kdf_salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut kdf_salt);
+        OsRng.fill_bytes(&mut kdf_salt);
 
         let kek = PassphraseProvider::derive_kek(
             passphrase,
@@ -273,16 +273,16 @@ impl MultiRecipientEnvelope {
 
         // Try standard slot AAD first
         let cipher = create_cipher(CipherSuite::Aes256Gcm, &kek);
-        let mut buffer = slot.wrapped_dek.clone();
+        let mut buffer = Zeroizing::new(slot.wrapped_dek.clone());
 
         if cipher
             .decrypt(&PASSPHRASE_SLOT_NONCE, PASSPHRASE_SLOT_AAD, &mut buffer)
             .is_ok()
             && buffer.len() == 32
         {
-            let mut key = [0u8; 32];
+            let mut key = Zeroizing::new([0u8; 32]);
             key.copy_from_slice(&buffer);
-            return Ok(SecretKey::new(key));
+            return Ok(SecretKey::new(*key));
         }
 
         // Try legacy provider unwrapping
@@ -355,17 +355,17 @@ impl MultiRecipientEnvelope {
         let mut prk_mac = HmacSha256::new_from_slice(salt)
             .map_err(|e| CoreError::CryptoError(format!("HKDF salt error: {e}")))?;
         prk_mac.update(ikm);
-        let prk = prk_mac.finalize().into_bytes();
+        let mut prk = Zeroizing::new([0u8; 32]);
+        prk.copy_from_slice(&prk_mac.finalize().into_bytes());
 
-        let mut okm_mac = HmacSha256::new_from_slice(&prk)
+        let mut okm_mac = HmacSha256::new_from_slice(&*prk)
             .map_err(|e| CoreError::CryptoError(format!("HKDF expand error: {e}")))?;
         okm_mac.update(info);
         okm_mac.update(&[0x01]);
-        let okm = okm_mac.finalize().into_bytes();
+        let mut okm = Zeroizing::new([0u8; 32]);
+        okm.copy_from_slice(&okm_mac.finalize().into_bytes());
 
-        let mut kek = [0u8; 32];
-        kek.copy_from_slice(&okm[..32]);
-        Ok(SecretKey::new(kek))
+        Ok(SecretKey::new(*okm))
     }
 }
 

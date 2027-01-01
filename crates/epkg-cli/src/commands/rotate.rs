@@ -6,26 +6,23 @@ use colored::Colorize;
 use epkg_core::format::ContainerHeader;
 use epkg_local_kms::{ContainerRotator, KeyfileProvider, KmsProvider, PassphraseProvider};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, BufWriter, Write};
+use std::path::Path;
+use tempfile::NamedTempFile;
 
 /// Execute the key rotation subcommand.
 pub fn execute(args: RotateArgs, json_mode: bool, quiet_mode: bool) -> Result<()> {
     let input_path = &args.input;
-    let temp_output = args
-        .output
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("{}.tmp_rotated", input_path.display())));
+    let explicit_output = args.resolved_output().cloned();
 
-    // 1. Read header to extract KDF parameters
-    let in_file = File::open(input_path)
-        .with_context(|| format!("Failed to open container file: {:?}", input_path))?;
-    let mut peek_reader = BufReader::new(in_file);
-
-    let mut peek_buf = vec![0u8; 4096];
-    let n = peek_reader.read(&mut peek_buf)?;
-    let unverified_header = ContainerHeader::read_from(&mut Cursor::new(&peek_buf[..n]), None)
-        .context("Failed to parse .epkg container header")?;
+    // 1. Read full length-prefixed header to extract KDF parameters
+    let unverified_header = {
+        let in_file = File::open(input_path)
+            .with_context(|| format!("Failed to open container file: {:?}", input_path))?;
+        let mut peek_reader = BufReader::new(in_file);
+        ContainerHeader::read_from(&mut peek_reader, None)
+            .context("Failed to parse .epkg container header")?
+    };
 
     // 2. Resolve Old Provider
     let old_provider = resolve_provider(
@@ -40,22 +37,44 @@ pub fn execute(args: RotateArgs, json_mode: bool, quiet_mode: bool) -> Result<()
         resolve_new_provider(args.new_passphrase.as_deref(), args.new_key_file.as_deref())?;
 
     // 4. Perform Header-Only Key Rotation
-    let in_file = File::open(input_path)?;
-    let mut reader = BufReader::new(in_file);
-    let out_file = File::create(&temp_output)
-        .with_context(|| format!("Failed to create temporary output file: {:?}", temp_output))?;
-    let mut writer = BufWriter::new(out_file);
+    let (new_header, bytes_copied, final_dest) = if let Some(out_path) = explicit_output {
+        let in_file = File::open(input_path)?;
+        let mut reader = BufReader::new(in_file);
+        let out_file = File::create(&out_path)
+            .with_context(|| format!("Failed to create output file: {:?}", out_path))?;
+        let mut writer = BufWriter::new(out_file);
 
-    let (new_header, bytes_copied) =
-        ContainerRotator::rotate(&mut reader, &mut writer, &*old_provider, &*new_provider)
-            .context("Key rotation failed (invalid current credentials or corrupted header)")?;
+        let (hdr, copied) =
+            ContainerRotator::rotate(&mut reader, &mut writer, &*old_provider, &*new_provider)
+                .context("Key rotation failed (invalid current credentials or corrupted header)")?;
+        writer.flush()?;
+        (hdr, copied, out_path)
+    } else {
+        let parent_dir = input_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temp_file = NamedTempFile::new_in(parent_dir)
+            .with_context(|| format!("Failed to create temporary file in {:?}", parent_dir))?;
 
-    // If no explicit output was given, replace input with rotated file atomically
-    if args.output.is_none() {
-        std::fs::rename(&temp_output, input_path)?;
-    }
-
-    let final_dest = args.output.unwrap_or_else(|| input_path.clone());
+        let (hdr, copied) = {
+            let in_file = File::open(input_path)?;
+            let mut reader = BufReader::new(in_file);
+            let mut writer = BufWriter::new(temp_file.as_file_mut());
+            let res =
+                ContainerRotator::rotate(&mut reader, &mut writer, &*old_provider, &*new_provider)
+                    .context(
+                        "Key rotation failed (invalid current credentials or corrupted header)",
+                    )?;
+            writer.flush()?;
+            res
+        };
+        // Reader and writer handles are closed before atomic replace (required on Windows)
+        temp_file
+            .persist(input_path)
+            .map_err(|e| anyhow::anyhow!("Failed to replace container atomically: {}", e.error))?;
+        (hdr, copied, input_path.clone())
+    };
 
     if json_mode {
         let json_result = serde_json::json!({

@@ -3,21 +3,31 @@
 use crate::state::AppState;
 use crate::types::{
     ContainerInspection, DecryptRequest, DecryptSummary, EncryptRequest, EncryptSummary,
-    HardwareInfoResponse, KeyPairResponse, ProgressEventPayload, QuorumSlotSummary,
-    RecipientSlotSummary,
+    HardwareInfoResponse, KeyPairResponse, ProgressEventPayload, QuorumReconstructRequest,
+    QuorumReconstructResponse, QuorumSlotSummary, QuorumSplitRequest, QuorumSplitResponse,
+    RecipientSlotSummary, RotateRequest, RotateSummary, VerifyRequest, VerifySummary,
 };
 use epkg_core::compress::CompressionAlgorithm;
 use epkg_core::crypto::CipherSuite;
 use epkg_core::format::{find_sfx_trailer, ContainerHeader, SlotType};
 use epkg_core::hw::HardwareFeatures;
 use epkg_core::memory::SecretKey;
-use epkg_core::stream::{ParallelConfig, ParallelStreamEncryptor, SyncDecryptor, SyncEncryptor};
-use epkg_local_kms::{
-    format_public_key, format_secret_key, parse_public_key, parse_secret_key,
-    MultiRecipientEnvelope,
+use epkg_core::stream::{
+    ParallelConfig, ParallelStreamEncryptor, ParallelStreamVerifier, SyncDecryptor, SyncEncryptor,
 };
+use epkg_crypto_agility::{
+    format_hybrid_public_key, format_hybrid_secret_key, parse_hybrid_public_key,
+    parse_hybrid_secret_key, unwrap_from_header_with_hybrid, wrap_dek_for_hybrid_slot, HybridKem,
+};
+use epkg_local_kms::quorum::{reconstruct_secret, split_secret, RecoveryShare};
+use epkg_local_kms::{
+    format_public_key, format_secret_key, parse_public_key, parse_secret_key, ContainerRotator,
+    MultiRecipientEnvelope, PassphraseProvider,
+};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -157,12 +167,20 @@ pub fn execute_encryption_core(
         recipient_slots.push(slot);
     }
 
-    // Wrap for Asymmetric Public Key Recipients
+    // Wrap for Asymmetric Public Key Recipients (X25519 or Hybrid X25519 + ML-KEM-768)
     for recipient_str in &req.recipients {
-        let pk = parse_public_key(recipient_str)
-            .map_err(|e| format!("Invalid recipient public key '{recipient_str}': {e}"))?;
-        let slot = MultiRecipientEnvelope::wrap_for_x25519(&dek, &pk)
-            .map_err(|e| format!("Public key wrapping failed for '{recipient_str}': {e}"))?;
+        let trimmed = recipient_str.trim();
+        let slot = if trimmed.starts_with("epkg-pq-pub:") {
+            let pq_pk = parse_hybrid_public_key(trimmed)
+                .map_err(|e| format!("Invalid Hybrid Post-Quantum public key: {e}"))?;
+            wrap_dek_for_hybrid_slot(&dek, &pq_pk)
+                .map_err(|e| format!("Hybrid Post-Quantum key wrapping failed: {e}"))?
+        } else {
+            let pk = parse_public_key(trimmed)
+                .map_err(|e| format!("Invalid recipient public key '{trimmed}': {e}"))?;
+            MultiRecipientEnvelope::wrap_for_x25519(&dek, &pk)
+                .map_err(|e| format!("Public key wrapping failed for '{trimmed}': {e}"))?
+        };
         recipient_slots.push(slot);
     }
 
@@ -984,12 +1002,20 @@ pub fn execute_decryption_core(
         }
     });
 
-    // 1. Resolve secret key / passphrase / keyfile
+    // 1. Resolve secret key (X25519 or Hybrid ML-KEM-768) / passphrase / keyfile
     let mut secret_key_bytes = None;
+    let mut hybrid_secret_key = None;
     if let Some(ref sec_str) = req.secret_key {
-        let sk =
-            parse_secret_key(sec_str).map_err(|e| format!("Invalid secret key format: {e}"))?;
-        secret_key_bytes = Some(sk);
+        let trimmed = sec_str.trim();
+        if trimmed.contains("epkg-pq-sec:") {
+            let pq_sk = parse_hybrid_secret_key(trimmed)
+                .map_err(|e| format!("Invalid Hybrid Post-Quantum secret key format: {e}"))?;
+            hybrid_secret_key = Some(pq_sk);
+        } else {
+            let sk =
+                parse_secret_key(trimmed).map_err(|e| format!("Invalid secret key format: {e}"))?;
+            secret_key_bytes = Some(sk);
+        }
     }
 
     let mut keyfile_passphrase = None;
@@ -1001,13 +1027,39 @@ pub fn execute_decryption_core(
 
     let pass_to_try = req.passphrase.as_deref().or(keyfile_passphrase.as_deref());
 
-    // 2. Unlock DEK
-    let dek = MultiRecipientEnvelope::unwrap_from_header(
-        &header,
-        pass_to_try,
-        secret_key_bytes.as_ref(),
-        None,
-    )
+    let mut parsed_shares = Vec::new();
+    for raw in &req.shares {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let share = RecoveryShare::parse_armored(trimmed)
+                .map_err(|e| format!("Invalid recovery share: {e}"))?;
+            parsed_shares.push(share);
+        }
+    }
+    let shares_opt = if parsed_shares.is_empty() {
+        None
+    } else {
+        Some(parsed_shares.as_slice())
+    };
+
+    // 2. Unlock DEK (Hybrid PQC -> X25519 / Quorum / Passphrase)
+    let dek = if let Some(ref pq_sk) = hybrid_secret_key {
+        unwrap_from_header_with_hybrid(&header, pq_sk).or_else(|_| {
+            MultiRecipientEnvelope::unwrap_from_header(
+                &header,
+                pass_to_try,
+                secret_key_bytes.as_ref(),
+                shares_opt,
+            )
+        })
+    } else {
+        MultiRecipientEnvelope::unwrap_from_header(
+            &header,
+            pass_to_try,
+            secret_key_bytes.as_ref(),
+            shares_opt,
+        )
+    }
     .map_err(|e| format!("Authentication/Decryption failure (incorrect passphrase/key or corrupt container): {e}"))?;
 
     // 3. Reopen container and stream decrypt
@@ -1128,6 +1180,318 @@ pub fn generate_keypair() -> Result<KeyPairResponse, String> {
     Ok(KeyPairResponse {
         public_key: format_public_key(&pk),
         secret_key: format_secret_key(&sk),
+    })
+}
+
+/// Generate a fresh Hybrid Post-Quantum keypair (`X25519 + ML-KEM-768` / NIST FIPS 203).
+#[tauri::command]
+pub fn generate_pq_keypair() -> Result<KeyPairResponse, String> {
+    let (pk, sk) = HybridKem::generate_keypair();
+    let sk_formatted = format_hybrid_secret_key(&sk);
+    Ok(KeyPairResponse {
+        public_key: format_hybrid_public_key(&pk),
+        secret_key: sk_formatted.as_str().to_string(),
+    })
+}
+
+/// Verify cryptographic integrity of an `.epkg` container without writing plaintext to disk.
+#[tauri::command]
+pub async fn verify_container(request: VerifyRequest) -> Result<VerifySummary, String> {
+    tokio::task::spawn_blocking(move || execute_verification_core(request))
+        .await
+        .map_err(|e| format!("Verification task failed: {e}"))?
+}
+
+/// Standalone zero-disk-write container verification routine.
+pub fn execute_verification_core(req: VerifyRequest) -> Result<VerifySummary, String> {
+    let in_path = PathBuf::from(&req.input_path);
+    if !in_path.exists() || !in_path.is_file() {
+        return Err(format!("Container file not found: {}", req.input_path));
+    }
+
+    let in_len = in_path
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("Failed to read container metadata: {e}"))?;
+
+    let mut in_file =
+        File::open(&in_path).map_err(|e| format!("Failed to open container file: {e}"))?;
+    let sfx_info = find_sfx_trailer(&mut in_file, in_len);
+    let payload_offset = sfx_info
+        .as_ref()
+        .map(|(_, t)| u64::from_le_bytes(t[0..8].try_into().unwrap()))
+        .unwrap_or(0);
+    let payload_len = sfx_info
+        .as_ref()
+        .map(|(_, t)| u64::from_le_bytes(t[8..16].try_into().unwrap()))
+        .unwrap_or(in_len);
+
+    in_file
+        .seek(SeekFrom::Start(payload_offset))
+        .map_err(|e| format!("Failed to seek container payload: {e}"))?;
+    let mut header_reader = BufReader::new(in_file);
+    let header = ContainerHeader::read_from(&mut header_reader, None)
+        .map_err(|e| format!("Failed to parse container header: {e}"))?;
+
+    let mut secret_key_bytes = None;
+    let mut hybrid_secret_key = None;
+    if let Some(ref sec_str) = req.secret_key {
+        let trimmed = sec_str.trim();
+        if !trimmed.is_empty() {
+            if trimmed.contains("epkg-pq-sec:") {
+                hybrid_secret_key = Some(
+                    parse_hybrid_secret_key(trimmed)
+                        .map_err(|e| format!("Invalid Hybrid PQ secret key: {e}"))?,
+                );
+            } else {
+                secret_key_bytes = Some(
+                    parse_secret_key(trimmed)
+                        .map_err(|e| format!("Invalid X25519 secret key: {e}"))?,
+                );
+            }
+        }
+    }
+
+    let mut parsed_shares = Vec::new();
+    for raw in &req.shares {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            parsed_shares.push(
+                RecoveryShare::parse_armored(trimmed)
+                    .map_err(|e| format!("Invalid recovery share: {e}"))?,
+            );
+        }
+    }
+    let shares_opt = if parsed_shares.is_empty() {
+        None
+    } else {
+        Some(parsed_shares.as_slice())
+    };
+    let pass_opt = req.passphrase.as_deref().filter(|s| !s.is_empty());
+
+    let dek = if let Some(ref pq_sk) = hybrid_secret_key {
+        unwrap_from_header_with_hybrid(&header, pq_sk).or_else(|_| {
+            MultiRecipientEnvelope::unwrap_from_header(
+                &header,
+                pass_opt,
+                secret_key_bytes.as_ref(),
+                shares_opt,
+            )
+        })
+    } else {
+        MultiRecipientEnvelope::unwrap_from_header(
+            &header,
+            pass_opt,
+            secret_key_bytes.as_ref(),
+            shares_opt,
+        )
+    }
+    .map_err(|e| format!("Credential verification failed: {e}"))?;
+
+    let mut verify_file =
+        File::open(&in_path).map_err(|e| format!("Failed to reopen container: {e}"))?;
+    verify_file
+        .seek(SeekFrom::Start(payload_offset))
+        .map_err(|e| format!("Failed to seek payload: {e}"))?;
+    let mut reader = BufReader::new(verify_file.take(payload_len));
+
+    let report = ParallelStreamVerifier::verify(&mut reader, &dek, None)
+        .map_err(|e| format!("Integrity verification failed: {e}"))?;
+
+    Ok(VerifySummary {
+        file_path: req.input_path,
+        valid: report.valid,
+        container_version: report.container_version,
+        total_chunks: report.total_chunks,
+        ciphertext_bytes: report.ciphertext_bytes,
+        cipher_suite: format!("{:?}", report.cipher),
+        compression: format!("{:?}", report.compression),
+        file_id: report.file_id,
+    })
+}
+
+/// Rotate the passphrase of an `.epkg` container without re-encrypting payload chunks.
+#[tauri::command]
+pub async fn rotate_container(request: RotateRequest) -> Result<RotateSummary, String> {
+    tokio::task::spawn_blocking(move || execute_rotation_core(request))
+        .await
+        .map_err(|e| format!("Rotation task failed: {e}"))?
+}
+
+/// Standalone header-only key rotation routine.
+pub fn execute_rotation_core(req: RotateRequest) -> Result<RotateSummary, String> {
+    let input_path = PathBuf::from(&req.input_path);
+    if !input_path.exists() || !input_path.is_file() {
+        return Err(format!("Container file not found: {}", req.input_path));
+    }
+    if req.old_passphrase.is_empty() || req.new_passphrase.is_empty() {
+        return Err("Both current and new passphrases are required".into());
+    }
+
+    let unverified_header = {
+        let in_file =
+            File::open(&input_path).map_err(|e| format!("Failed to open container: {e}"))?;
+        let mut reader = BufReader::new(in_file);
+        ContainerHeader::read_from(&mut reader, None)
+            .map_err(|e| format!("Failed to parse container header: {e}"))?
+    };
+
+    let old_provider = PassphraseProvider::new(
+        &req.old_passphrase,
+        unverified_header.kdf_salt,
+        unverified_header.kdf_memory_kib,
+        unverified_header.kdf_iterations,
+        unverified_header.kdf_parallelism,
+    )
+    .map_err(|e| format!("Failed to derive current KEK: {e}"))?;
+
+    let new_provider = PassphraseProvider::new_with_fresh_salt(
+        &req.new_passphrase,
+        unverified_header.kdf_memory_kib,
+        unverified_header.kdf_iterations,
+        unverified_header.kdf_parallelism,
+    )
+    .map_err(|e| format!("Failed to derive new KEK: {e}"))?;
+
+    let explicit_out = req
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let (new_header, bytes_copied, final_dest) = if let Some(out_path) = explicit_out {
+        let in_file =
+            File::open(&input_path).map_err(|e| format!("Failed to open container: {e}"))?;
+        let mut reader = BufReader::new(in_file);
+        let out_file =
+            File::create(&out_path).map_err(|e| format!("Failed to create output file: {e}"))?;
+        let mut writer = BufWriter::new(out_file);
+        let (hdr, copied) =
+            ContainerRotator::rotate(&mut reader, &mut writer, &old_provider, &new_provider)
+                .map_err(|e| format!("Key rotation failed: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush rotated container: {e}"))?;
+        (hdr, copied, out_path)
+    } else {
+        let parent_dir = input_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temp_file = tempfile::NamedTempFile::new_in(parent_dir)
+            .map_err(|e| format!("Failed to create temp file: {e}"))?;
+
+        let (hdr, copied) = {
+            let in_file =
+                File::open(&input_path).map_err(|e| format!("Failed to open container: {e}"))?;
+            let mut reader = BufReader::new(in_file);
+            let mut writer = BufWriter::new(temp_file.as_file_mut());
+            let res =
+                ContainerRotator::rotate(&mut reader, &mut writer, &old_provider, &new_provider)
+                    .map_err(|e| format!("Key rotation failed: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush rotated container: {e}"))?;
+            res
+        };
+        temp_file
+            .persist(&input_path)
+            .map_err(|e| format!("Failed to replace container atomically: {}", e.error))?;
+        (hdr, copied, input_path)
+    };
+
+    Ok(RotateSummary {
+        input_path: req.input_path,
+        output_path: final_dest.display().to_string(),
+        chunk_bytes_copied: bytes_copied,
+        new_key_identifier: new_header.key_identifier,
+    })
+}
+
+/// Split a 32-byte secret (or freshly generated random secret) into M-of-N Shamir recovery shares.
+#[tauri::command]
+pub fn quorum_split(request: QuorumSplitRequest) -> Result<QuorumSplitResponse, String> {
+    if request.threshold_m < 2 {
+        return Err("Threshold M must be at least 2".into());
+    }
+    if request.total_shares_n < request.threshold_m {
+        return Err(format!(
+            "Total shares N ({}) cannot be less than threshold M ({})",
+            request.total_shares_n, request.threshold_m
+        ));
+    }
+
+    let secret = if let Some(ref hex_str) = request.secret_hex {
+        let trimmed = hex_str.trim();
+        if trimmed.is_empty() {
+            *SecretKey::generate().as_bytes()
+        } else {
+            let bytes = hex::decode(trimmed).map_err(|e| format!("Invalid hex secret: {e}"))?;
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "Secret must be exactly 32 bytes (64 hex chars), got {} bytes",
+                    bytes.len()
+                ));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            arr
+        }
+    } else {
+        *SecretKey::generate().as_bytes()
+    };
+
+    let mut slot_id = [0u8; 16];
+    OsRng.fill_bytes(&mut slot_id);
+
+    let shares = split_secret(
+        &secret,
+        slot_id,
+        request.threshold_m,
+        request.total_shares_n,
+    )
+    .map_err(|e| format!("Shamir split failed: {e}"))?;
+
+    let armored: Vec<String> = shares
+        .iter()
+        .map(RecoveryShare::to_armored_string)
+        .collect();
+
+    Ok(QuorumSplitResponse {
+        threshold_m: request.threshold_m,
+        total_shares_n: request.total_shares_n,
+        secret_hex: hex::encode(secret),
+        shares: armored,
+    })
+}
+
+/// Reconstruct a 32-byte secret from M valid armored Shamir recovery shares.
+#[tauri::command]
+pub fn quorum_reconstruct(
+    request: QuorumReconstructRequest,
+) -> Result<QuorumReconstructResponse, String> {
+    let mut parsed = Vec::new();
+    for raw in &request.shares {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            parsed.push(
+                RecoveryShare::parse_armored(trimmed)
+                    .map_err(|e| format!("Failed to parse share: {e}"))?,
+            );
+        }
+    }
+
+    if parsed.len() < 2 {
+        return Err("At least 2 valid recovery shares are required".into());
+    }
+
+    let secret = reconstruct_secret(&parsed, None)
+        .map_err(|e| format!("Failed to reconstruct secret: {e}"))?;
+
+    Ok(QuorumReconstructResponse {
+        secret_hex: hex::encode(secret),
+        shares_used: parsed.len(),
     })
 }
 

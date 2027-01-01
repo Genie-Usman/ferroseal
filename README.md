@@ -18,9 +18,9 @@
 
 It bridges the gap between simple single-file encryptors (like `age`) and legacy keyring suites (like `GPG`) by combining modern streaming AEAD cryptography with operational capabilities needed for real-world backups, software artifacts, and long-term archival:
 
-- **Authenticated Streaming Encryption:** Constant-memory chunked `AES-256-GCM` and `ChaCha20-Poly1305` (sync, async Tokio, and parallel Rayon pipelines) with optional `Zstd` compression. Every chunk binds `FileID || ChunkIndex || IsFinal || ChunkLength` in AEAD AAD to prevent chunk deletion, duplication, reordering, or truncation.
-- **Hybrid Post-Quantum Key Exchange:** Built-in `X25519 + ML-KEM-768` (NIST FIPS 203) hybrid encapsulation via HKDF combiner to defend long-lived archives against harvest-now-decrypt-later attacks.
-- **Header-Only Key Rotation (`epkg rotate`):** Rotate passphrases or keyfiles on multi-gigabyte containers in milliseconds by re-wrapping only the Data Encryption Key (DEK) header — no payload re-encryption required.
+- **Authenticated Streaming Encryption:** Constant-memory chunked `AES-256-GCM` and `ChaCha20-Poly1305` (sync, async Tokio, and parallel Rayon pipelines) with optional `Zstd` compression. Every chunk derives a unique 96-bit nonce (`Base_IV XOR (ChunkIndex << 32)`) and binds `FileID || Version || ChunkIndex || FinalFlag` in AEAD AAD to prevent chunk deletion, splicing, duplication, reordering, or truncation.
+- **Hybrid Post-Quantum Key Exchange:** Built-in `X25519 + ML-KEM-768` (NIST FIPS 203) hybrid encapsulation via HKDF combiner (`epkg keygen --pq` and Desktop GUI) to defend long-lived archives against harvest-now-decrypt-later attacks.
+- **Header-Only Key Rotation (`epkg rotate`):** Rotate passphrases or keyfiles on large containers without re-encrypting payload chunks — only the Data Encryption Key (DEK) header and Header-MAC are rewritten.
 - **Zero-Disk-Write Verification (`epkg verify`):** Stream-verify Header-MAC and every chunk's AEAD tag without ever writing plaintext to disk.
 - **M-of-N Break-Glass Recovery (`epkg quorum`):** Built-in Shamir's Secret Sharing over `GF(256)` for threshold disaster recovery.
 - **Multi-File Encrypted Packages & Random Access:** Pack directory trees with an authenticated manifest and read individual entries on demand (`PackageArchive` / `epkg-ffi`).
@@ -61,10 +61,11 @@ cargo build --release -p epkg-cli
 
 ```bash
 # 1. Encrypt a file with Argon2id passphrase + Zstd compression (auto-selects AES-256-GCM or ChaCha20-Poly1305)
-epkg encrypt backup.tar --output backup.tar.epkg
+epkg encrypt backup.tar --compress zstd --output backup.tar.epkg
 
-# 2. Generate an X25519 keypair for multi-recipient encryption
-epkg keygen --output alice.key
+# 2. Generate a Hybrid Post-Quantum (X25519 + ML-KEM-768) keypair and encrypt to it
+epkg keygen --pq --output alice.key --pub-out alice.pub
+epkg encrypt backup.tar --recipient-file alice.pub --output backup-pq.tar.epkg
 
 # 3. Inspect container header, KDF parameters, and recipient slots without decrypting
 epkg inspect backup.tar.epkg
@@ -72,13 +73,13 @@ epkg inspect backup.tar.epkg
 # 4. Verify cryptographic integrity of all chunks without writing plaintext to disk
 epkg verify backup.tar.epkg
 
-# 5. Rotate container passphrase in-place (header-only; does not re-encrypt payload)
+# 5. Rotate container passphrase (header-only; does not re-encrypt payload chunks)
 epkg rotate backup.tar.epkg --output backup-rotated.tar.epkg
 
 # 6. Split a 32-byte recovery secret into 3-of-5 Shamir shares
-epkg quorum split --threshold 3 --shares 5 --output-dir ./shares
+epkg quorum split --threshold 3 --shares 5 --out-dir ./shares
 
-# 7. Decrypt and authenticate
+# 7. Decrypt and authenticate (passphrase or --identity alice.key)
 epkg decrypt backup.tar.epkg --output backup.tar
 ```
 
@@ -104,17 +105,16 @@ epkg decrypt backup.tar.epkg --output backup.tar
 
 ```text
 +-----------------------------------------------------------------------+
-|  FILE HEADER (Magic "EPKG\x01\x00", Version, Cipher, Compression)     |
+|  PREAMBLE: Magic "EPKG" (4B) | Version u16 BE (=3) | HeaderLen u32 BE |
 +-----------------------------------------------------------------------+
-|  PROTOBUF METADATA & RECIPIENT SLOTS (Argon2id / X25519 / ML-KEM-768) |
-|  Authenticated by HMAC-SHA256 Header-MAC                              |
+|  PROTOBUF HEADER (EpkgHeaderProto)                                    |
+|  FileID, BaseIV, Cipher, Compression, KDF, Recipient/Quorum Slots     |
+|  Authenticated by 32-byte HMAC-SHA256 Header-MAC                      |
 +-----------------------------------------------------------------------+
 |  ENCRYPTED CHUNK STREAM (Constant-Memory Streaming)                   |
-|  ├── Chunk 0: [Header] [Derived 96-bit Nonce] [Ciphertext] [16B Tag]  |
-|  ├── Chunk 1: [Header] [Derived 96-bit Nonce] [Ciphertext] [16B Tag]  |
-|  └── Chunk N: [Header] [Derived 96-bit Nonce] [Ciphertext] [16B Tag]  |
-+-----------------------------------------------------------------------+
-|  AUTHENTICATED TRAILER (Final chunk marker, total length, magic)      |
+|  ├── Chunk 0: [FrameLen u32 BE] [AEAD Ciphertext || 16B Auth Tag]     |
+|  ├── Chunk 1: [FrameLen u32 BE] [AEAD Ciphertext || 16B Auth Tag]     |
+|  └── Chunk N: [FrameLen u32 BE] [AEAD Ciphertext || 16B Tag] (FINAL)  |
 +-----------------------------------------------------------------------+
 ```
 

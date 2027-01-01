@@ -80,7 +80,7 @@ pub struct QuorumSplitArgs {
     pub shares: u8,
 
     /// Optional directory to save individual share files into (e.g. ./shares/)
-    #[arg(short = 'o', long = "out-dir")]
+    #[arg(short = 'o', long = "out-dir", alias = "output-dir")]
     pub out_dir: Option<PathBuf>,
 
     /// Optional hex-encoded 32-byte secret to split (generates a random secret if omitted)
@@ -123,8 +123,18 @@ pub struct EncryptArgs {
     /// Input file or directory path (reads from standard input if omitted)
     pub input: Option<PathBuf>,
 
+    /// Output .epkg file or directory path (positional; alternatively use -o / --output)
+    #[arg(value_name = "OUTPUT")]
+    pub output_pos: Option<PathBuf>,
+
     /// Output .epkg file or directory path (writes to standard output if omitted)
-    pub output: Option<PathBuf>,
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "PATH",
+        conflicts_with = "output_pos"
+    )]
+    pub output_flag: Option<PathBuf>,
 
     /// Passphrase for Argon2id key derivation (prompts securely if omitted)
     #[arg(short, long)]
@@ -138,9 +148,13 @@ pub struct EncryptArgs {
     #[arg(short, long)]
     pub key_file: Option<PathBuf>,
 
-    /// Public key recipient(s) for asymmetric envelope encryption (can be repeated)
+    /// Public key recipient(s) (epkg-pub:... or epkg-pq-pub:..., can be repeated)
     #[arg(short = 'R', long = "recipient", action = clap::ArgAction::Append)]
     pub recipients: Vec<String>,
+
+    /// Path(s) to file(s) containing recipient public keys (X25519 or Hybrid ML-KEM-768)
+    #[arg(long = "recipient-file", action = clap::ArgAction::Append)]
+    pub recipient_files: Vec<PathBuf>,
 
     /// Create an inline Shamir's Secret Sharing quorum recovery slot (e.g. 3:5 or 3/5)
     #[arg(long = "create-quorum")]
@@ -191,13 +205,31 @@ pub struct EncryptArgs {
     pub tags: Vec<String>,
 }
 
+impl EncryptArgs {
+    /// Return the resolved output path from either `--output` / `-o` or the positional argument.
+    #[must_use]
+    pub fn resolved_output(&self) -> Option<&PathBuf> {
+        self.output_flag.as_ref().or(self.output_pos.as_ref())
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct DecryptArgs {
     /// Input .epkg file or directory path (reads from standard input if omitted)
     pub input: Option<PathBuf>,
 
+    /// Output plaintext file or directory path (positional; alternatively use -o / --output)
+    #[arg(value_name = "OUTPUT")]
+    pub output_pos: Option<PathBuf>,
+
     /// Output plaintext file or directory path (writes to standard output if omitted)
-    pub output: Option<PathBuf>,
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "PATH",
+        conflicts_with = "output_pos"
+    )]
+    pub output_flag: Option<PathBuf>,
 
     /// Passphrase for Argon2id key derivation (prompts securely if omitted)
     #[arg(short, long)]
@@ -228,11 +260,27 @@ pub struct DecryptArgs {
     pub recursive: bool,
 }
 
+impl DecryptArgs {
+    /// Return the resolved output path from either `--output` / `-o` or the positional argument.
+    #[must_use]
+    pub fn resolved_output(&self) -> Option<&PathBuf> {
+        self.output_flag.as_ref().or(self.output_pos.as_ref())
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct KeygenArgs {
-    /// Output path prefix for generated keypair (default: stdout / identity file)
+    /// Output path for generated private identity file (default: stdout)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+
+    /// Generate a Hybrid Post-Quantum keypair (X25519 + ML-KEM-768 / NIST FIPS 203)
+    #[arg(long = "pq", alias = "hybrid-pqc")]
+    pub pq: bool,
+
+    /// Optional path to write the public key file for sharing with senders
+    #[arg(long = "pub-out")]
+    pub pub_output: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -240,8 +288,18 @@ pub struct RotateArgs {
     /// Target .epkg container file to rotate
     pub input: PathBuf,
 
+    /// Output path for the rotated container (positional; overwrites input if omitted)
+    #[arg(value_name = "OUTPUT")]
+    pub output_pos: Option<PathBuf>,
+
     /// Output path for the rotated container (overwrites input if omitted)
-    pub output: Option<PathBuf>,
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "PATH",
+        conflicts_with = "output_pos"
+    )]
+    pub output_flag: Option<PathBuf>,
 
     /// Current passphrase of the container
     #[arg(long)]
@@ -258,6 +316,14 @@ pub struct RotateArgs {
     /// New keyfile path
     #[arg(long)]
     pub new_key_file: Option<PathBuf>,
+}
+
+impl RotateArgs {
+    /// Return the resolved output path from either `--output` / `-o` or the positional argument.
+    #[must_use]
+    pub fn resolved_output(&self) -> Option<&PathBuf> {
+        self.output_flag.as_ref().or(self.output_pos.as_ref())
+    }
 }
 
 #[derive(Args, Debug)]
@@ -384,6 +450,10 @@ pub struct PackModuleArgs {
     /// Public key recipient(s) for asymmetric envelope encryption (can be repeated)
     #[arg(short = 'R', long = "recipient", action = clap::ArgAction::Append)]
     pub recipients: Vec<String>,
+
+    /// Path(s) to file(s) containing recipient public keys (X25519 or Hybrid ML-KEM-768)
+    #[arg(long = "recipient-file", action = clap::ArgAction::Append)]
+    pub recipient_files: Vec<PathBuf>,
 
     /// Create an inline Shamir's Secret Sharing quorum recovery slot (e.g. 3:5 or 3/5)
     #[arg(long = "create-quorum")]

@@ -1,4 +1,4 @@
-//! Subcommand implementations for `epkg-cli`.
+//! Subcommand implementations and shared recipient/identity helpers for `epkg-cli`.
 
 pub mod decrypt;
 pub mod encrypt;
@@ -10,3 +10,139 @@ pub mod pack_module;
 pub mod quorum;
 pub mod rotate;
 pub mod verify;
+
+use anyhow::{Context, Result};
+use epkg_core::format::{ContainerHeader, RecipientSlot};
+use epkg_core::memory::SecretKey;
+use epkg_crypto_agility::{
+    parse_hybrid_public_key, parse_hybrid_secret_key, unwrap_from_header_with_hybrid,
+    wrap_dek_for_hybrid_slot, HybridPublicKey, HybridSecretKey,
+};
+use std::path::{Path, PathBuf};
+
+/// Parsed public recipient key (classical X25519 or Hybrid X25519 + ML-KEM-768).
+#[derive(Debug, Clone)]
+pub enum ParsedRecipient {
+    /// Classical X25519 32-byte public key.
+    X25519([u8; 32]),
+    /// Hybrid Post-Quantum X25519 + ML-KEM-768 public key.
+    HybridPqc(HybridPublicKey),
+}
+
+/// Parsed private identity key (classical X25519 or Hybrid X25519 + ML-KEM-768).
+pub enum ParsedIdentity {
+    /// Classical X25519 32-byte secret key.
+    X25519([u8; 32]),
+    /// Hybrid Post-Quantum X25519 + ML-KEM-768 secret key.
+    HybridPqc(HybridSecretKey),
+}
+
+/// Parse a recipient public key string (`epkg-pq-pub:<hex>`, `epkg-pub:<hex>`, or 32-byte hex).
+pub fn parse_recipient_str(raw: &str) -> Result<ParsedRecipient> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("epkg-pq-pub:") {
+        let pk = parse_hybrid_public_key(trimmed)
+            .context("Failed to parse Hybrid Post-Quantum recipient public key")?;
+        return Ok(ParsedRecipient::HybridPqc(pk));
+    }
+
+    let pk = epkg_local_kms::parse_public_key(trimmed).context(
+        "Failed to parse recipient public key (expected 'epkg-pub:<hex>' or 'epkg-pq-pub:<hex>')",
+    )?;
+    Ok(ParsedRecipient::X25519(pk))
+}
+
+/// Collect and parse recipients from inline `--recipient` arguments and `--recipient-file` paths.
+pub fn collect_recipients(inline: &[String], files: &[PathBuf]) -> Result<Vec<ParsedRecipient>> {
+    let mut parsed = Vec::new();
+
+    for item in inline {
+        parsed.push(parse_recipient_str(item)?);
+    }
+
+    for path in files {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read recipient file: {:?}", path))?;
+        let mut found_any = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            parsed.push(
+                parse_recipient_str(trimmed)
+                    .with_context(|| format!("Invalid recipient key in file {:?}", path))?,
+            );
+            found_any = true;
+        }
+        if !found_any {
+            anyhow::bail!("Recipient file {:?} contains no public keys", path);
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Wrap a container DEK into a `RecipientSlot` for either a classical or hybrid PQ recipient.
+pub fn wrap_recipient_slot(dek: &SecretKey, recipient: &ParsedRecipient) -> Result<RecipientSlot> {
+    match recipient {
+        ParsedRecipient::X25519(pk) => {
+            epkg_local_kms::MultiRecipientEnvelope::wrap_for_x25519(dek, pk)
+                .context("Failed to wrap DEK for X25519 recipient")
+        }
+        ParsedRecipient::HybridPqc(pk) => wrap_dek_for_hybrid_slot(dek, pk)
+            .context("Failed to wrap DEK for Hybrid Post-Quantum recipient"),
+    }
+}
+
+/// Parse an identity file containing either a Hybrid PQ (`epkg-pq-sec:`) or X25519 (`epkg-sec:`) secret key.
+pub fn parse_identity_file(path: &Path) -> Result<ParsedIdentity> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read identity file: {:?}", path))?;
+    parse_identity_str(&content)
+        .with_context(|| format!("Failed to parse identity file: {:?}", path))
+}
+
+/// Parse an identity key string containing either a Hybrid PQ (`epkg-pq-sec:`) or X25519 (`epkg-sec:`) secret key.
+pub fn parse_identity_str(content: &str) -> Result<ParsedIdentity> {
+    let has_pq_secret = content.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.starts_with("epkg-pq-sec:")
+    });
+
+    if has_pq_secret {
+        let sk = parse_hybrid_secret_key(content)?;
+        return Ok(ParsedIdentity::HybridPqc(sk));
+    }
+
+    let sk = epkg_local_kms::parse_secret_key(content)?;
+    Ok(ParsedIdentity::X25519(sk))
+}
+
+/// Unwrap the DEK from a container header using any combination of hybrid PQ identity,
+/// classical X25519 identity, Shamir quorum shares, or passphrase.
+pub fn unwrap_dek_from_header(
+    header: &ContainerHeader,
+    passphrase: Option<&str>,
+    identity: Option<&ParsedIdentity>,
+    shares: Option<&[epkg_local_kms::quorum::RecoveryShare]>,
+) -> Result<SecretKey> {
+    if let Some(ParsedIdentity::HybridPqc(pq_sk)) = identity {
+        if let Ok(dek) = unwrap_from_header_with_hybrid(header, pq_sk) {
+            return Ok(dek);
+        }
+    }
+
+    let classical_sk = match identity {
+        Some(ParsedIdentity::X25519(sk)) => Some(sk),
+        _ => None,
+    };
+
+    epkg_local_kms::MultiRecipientEnvelope::unwrap_from_header(
+        header,
+        passphrase,
+        classical_sk,
+        shares,
+    )
+    .context("Failed to unwrap DEK — incorrect passphrase/identity key or corrupted container")
+}

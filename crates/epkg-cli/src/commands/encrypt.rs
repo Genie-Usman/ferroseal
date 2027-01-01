@@ -1,6 +1,7 @@
 //! Encryption command implementation.
 
 use crate::cli::{CipherArg, EncryptArgs};
+use crate::commands::{collect_recipients, wrap_recipient_slot};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use epkg_core::crypto::CipherSuite;
@@ -22,7 +23,8 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
         CipherArg::ChaCha20Poly1305 => CipherSuite::ChaCha20Poly1305,
     };
 
-    let has_recipients = !args.recipients.is_empty() || args.create_quorum.is_some();
+    let parsed_recipients = collect_recipients(&args.recipients, &args.recipient_files)?;
+    let has_recipients = !parsed_recipients.is_empty() || args.create_quorum.is_some();
 
     // 1. Resolve Passphrase if provided or if no recipients/quorum are specified
     let passphrase = if has_recipients
@@ -39,6 +41,8 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
         )?)
     };
 
+    let resolved_output = args.resolved_output().cloned();
+
     // 2. Handle Recursive Directory Encryption
     if let Some(ref input_path) = args.input {
         if input_path.is_dir() {
@@ -48,14 +52,12 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                     input_path
                 );
             }
-            let pass = passphrase
-                .as_deref()
-                .unwrap_or("DefaultDirectoryPassphrase");
-            let output_dir = args.output.unwrap_or_else(|| input_path.clone());
+            let output_dir = resolved_output.unwrap_or_else(|| input_path.clone());
             return crate::batch::encrypt_directory(
                 input_path,
                 &output_dir,
-                pass,
+                passphrase.as_deref(),
+                &parsed_recipients,
                 cipher_suite,
                 args.chunk_size,
                 args.kdf_memory_kib,
@@ -88,11 +90,9 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
         (Vec::new(), [0u8; 16])
     };
 
-    // Wrap for Asymmetric X25519 Recipients
-    for recipient_str in &args.recipients {
-        let pk = epkg_local_kms::parse_public_key(recipient_str)?;
-        let slot = epkg_local_kms::MultiRecipientEnvelope::wrap_for_x25519(&dek, &pk)?;
-        recipient_slots.push(slot);
+    // Wrap for Asymmetric Recipients (X25519 and Hybrid X25519 + ML-KEM-768)
+    for recipient in &parsed_recipients {
+        recipient_slots.push(wrap_recipient_slot(&dek, recipient)?);
     }
 
     let mut quorum_slot_opt = None;
@@ -176,7 +176,7 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
     });
 
     // 5. Stream encryption: Direct Files vs POSIX Stdin/Stdout Piping
-    let (bytes_encrypted, in_label, out_label) = match (&args.input, &args.output) {
+    let (bytes_encrypted, in_label, out_label) = match (&args.input, &resolved_output) {
         (Some(in_path), Some(out_path)) => {
             let in_file = File::open(in_path)
                 .with_context(|| format!("Failed to open input file: {:?}", in_path))?;

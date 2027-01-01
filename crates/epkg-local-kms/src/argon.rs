@@ -6,6 +6,7 @@ use epkg_core::crypto::{create_cipher, CipherSuite};
 use epkg_core::error::{CoreError, Result};
 use epkg_core::format::ContainerHeader;
 use epkg_core::memory::SecretKey;
+use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
@@ -51,7 +52,7 @@ impl PassphraseProvider {
         parallelism: u32,
     ) -> Result<Self> {
         let mut salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut salt);
+        OsRng.fill_bytes(&mut salt);
         Self::new(passphrase, salt, memory_kib, iterations, parallelism)
     }
 

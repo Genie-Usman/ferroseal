@@ -7,13 +7,16 @@
 use super::traits::KemScheme;
 use epkg_core::crypto::{create_cipher, CipherSuite};
 use epkg_core::error::{CoreError, Result};
+use epkg_core::format::{ContainerHeader, RecipientSlot, SlotType};
 use epkg_core::memory::SecretKey;
 use epkg_local_kms::KmsProvider;
 use hmac::{Hmac, Mac};
 use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
+use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -77,7 +80,7 @@ impl HybridPublicKey {
 }
 
 /// Hybrid secret key containing both X25519 and ML-KEM-768 private keys.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct HybridSecretKey {
     /// Classical X25519 static secret (32 bytes).
     pub x25519_sk: [u8; 32],
@@ -86,10 +89,10 @@ pub struct HybridSecretKey {
 }
 
 impl HybridSecretKey {
-    /// Serialize the hybrid secret key to raw bytes.
+    /// Serialize the hybrid secret key to zeroizing raw bytes.
     #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HYBRID_SK_LEN);
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(HYBRID_SK_LEN));
         out.extend_from_slice(&self.x25519_sk);
         out.extend_from_slice(&self.ml_kem_sk);
         out
@@ -168,10 +171,10 @@ impl HybridKem {
     #[must_use]
     #[allow(clippy::similar_names)]
     pub fn generate_keypair() -> (HybridPublicKey, HybridSecretKey) {
-        let mut rng = rand::thread_rng();
+        let mut rng = OsRng;
 
         // 1. Classical X25519 keypair
-        let x25519_sk = X25519StaticSecret::random_from_rng(&mut rng);
+        let x25519_sk = X25519StaticSecret::random_from_rng(rng);
         let x25519_pk = X25519PublicKey::from(&x25519_sk);
 
         // 2. Post-quantum ML-KEM-768 keypair
@@ -198,10 +201,10 @@ impl HybridKem {
     pub fn encapsulate_hybrid(
         recipient_pk: &HybridPublicKey,
     ) -> Result<(HybridCiphertext, SecretKey)> {
-        let mut rng = rand::thread_rng();
+        let mut rng = OsRng;
 
         // 1. Classical X25519 Ephemeral Key Exchange
-        let eph_sk = X25519StaticSecret::random_from_rng(&mut rng);
+        let eph_sk = X25519StaticSecret::random_from_rng(rng);
         let eph_pk = X25519PublicKey::from(&eph_sk);
         let recipient_x25519_pk = X25519PublicKey::from(recipient_pk.x25519_pk);
         let ss_classical = eph_sk.diffie_hellman(&recipient_x25519_pk);
@@ -274,7 +277,7 @@ impl HybridKem {
     /// Combine classical and post-quantum shared secrets via HKDF-SHA256.
     fn combine_secrets(ss_classical: &[u8], ss_pqc: &[u8], salt: &[u8]) -> Result<SecretKey> {
         // IKM = ss_classical || ss_pqc
-        let mut ikm = Vec::with_capacity(64);
+        let mut ikm = Zeroizing::new(Vec::with_capacity(64));
         ikm.extend_from_slice(ss_classical);
         ikm.extend_from_slice(ss_pqc);
 
@@ -282,18 +285,18 @@ impl HybridKem {
         let mut mac = HmacSha256::new_from_slice(salt)
             .map_err(|e| CoreError::CryptoError(format!("HKDF initialization error: {e}")))?;
         mac.update(&ikm);
-        let prk = mac.finalize().into_bytes();
+        let mut prk = Zeroizing::new([0u8; 32]);
+        prk.copy_from_slice(&mac.finalize().into_bytes());
 
         // HKDF-Expand: OKM = HMAC-SHA256(PRK, info || 0x01)
-        let mut expand_mac = HmacSha256::new_from_slice(&prk)
+        let mut expand_mac = HmacSha256::new_from_slice(&*prk)
             .map_err(|e| CoreError::CryptoError(format!("HKDF expand error: {e}")))?;
         expand_mac.update(HYBRID_KEM_INFO);
         expand_mac.update(&[0x01]);
-        let okm = expand_mac.finalize().into_bytes();
+        let mut okm = Zeroizing::new([0u8; 32]);
+        okm.copy_from_slice(&expand_mac.finalize().into_bytes());
 
-        let mut kek_arr = [0u8; 32];
-        kek_arr.copy_from_slice(&okm[..32]);
-        Ok(SecretKey::new(kek_arr))
+        Ok(SecretKey::new(*okm))
     }
 }
 
@@ -377,16 +380,16 @@ impl KmsProvider for HybridPqcProvider {
         let kek = HybridKem::decapsulate_hybrid(sk, &ct)?;
 
         let cipher = create_cipher(CipherSuite::Aes256Gcm, &kek);
-        let mut buffer = encrypted_dek_bytes.to_vec();
+        let mut buffer = Zeroizing::new(encrypted_dek_bytes.to_vec());
         cipher.decrypt(&HYBRID_DEK_WRAP_NONCE, HYBRID_DEK_WRAP_AAD, &mut buffer)?;
 
         if buffer.len() != 32 {
             return Err(CoreError::AuthFailure);
         }
 
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&buffer);
-        Ok(SecretKey::new(key))
+        Ok(SecretKey::new(*key))
     }
 
     fn fingerprint(&self) -> Result<String> {
@@ -395,6 +398,148 @@ impl KmsProvider for HybridPqcProvider {
         hasher.update(self.pk.to_bytes());
         Ok(hex::encode(hasher.finalize()))
     }
+}
+
+/// Format a hybrid post-quantum public key as `epkg-pq-pub:<hex>`.
+#[must_use]
+pub fn format_hybrid_public_key(pk: &HybridPublicKey) -> String {
+    format!("epkg-pq-pub:{}", hex::encode(pk.to_bytes()))
+}
+
+/// Format a hybrid post-quantum secret key as `epkg-pq-sec:<hex>`.
+#[must_use]
+pub fn format_hybrid_secret_key(sk: &HybridSecretKey) -> Zeroizing<String> {
+    let raw = sk.to_bytes();
+    Zeroizing::new(format!("epkg-pq-sec:{}", hex::encode(raw.as_slice())))
+}
+
+/// Parse a hybrid post-quantum public key from a string or multi-line key file.
+///
+/// Accepts lines prefixed with `epkg-pq-pub:<hex>` (skipping blank lines and `#` comments).
+///
+/// # Errors
+/// Returns `CoreError::CryptoError` if no valid hybrid public key is found.
+pub fn parse_hybrid_public_key(input: &str) -> Result<HybridPublicKey> {
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(hex_part) = trimmed.strip_prefix("epkg-pq-pub:") {
+            let bytes = hex::decode(hex_part).map_err(|_| {
+                CoreError::CryptoError("Invalid hex encoding in hybrid public key".into())
+            })?;
+            return HybridPublicKey::from_bytes(&bytes);
+        }
+    }
+
+    Err(CoreError::CryptoError(
+        "Invalid hybrid post-quantum public key: expected 'epkg-pq-pub:<hex>'".into(),
+    ))
+}
+
+/// Parse a hybrid post-quantum secret key from a string or identity file.
+///
+/// Accepts lines prefixed with `epkg-pq-sec:<hex>` (skipping blank lines and `#` comments).
+///
+/// # Errors
+/// Returns `CoreError::CryptoError` if no valid hybrid secret key is found.
+pub fn parse_hybrid_secret_key(input: &str) -> Result<HybridSecretKey> {
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(hex_part) = trimmed.strip_prefix("epkg-pq-sec:") {
+            let bytes = Zeroizing::new(hex::decode(hex_part).map_err(|_| {
+                CoreError::CryptoError("Invalid hex encoding in hybrid secret key".into())
+            })?);
+            return HybridSecretKey::from_bytes(&bytes);
+        }
+    }
+
+    Err(CoreError::CryptoError(
+        "Invalid hybrid post-quantum secret key: expected 'epkg-pq-sec:<hex>'".into(),
+    ))
+}
+
+/// Wrap a container DEK into a `SlotType::HybridPqc` recipient slot for an `X25519 + ML-KEM-768` public key.
+///
+/// # Errors
+/// Returns `CoreError::CryptoError` on encapsulation or AEAD wrapping failure.
+pub fn wrap_dek_for_hybrid_slot(
+    dek: &SecretKey,
+    recipient_pk: &HybridPublicKey,
+) -> Result<RecipientSlot> {
+    let (ct, kek) = HybridKem::encapsulate_hybrid(recipient_pk)?;
+    let cipher = create_cipher(CipherSuite::Aes256Gcm, &kek);
+
+    let mut wrapped_dek = dek.as_bytes().to_vec();
+    cipher.encrypt(
+        &HYBRID_DEK_WRAP_NONCE,
+        HYBRID_DEK_WRAP_AAD,
+        &mut wrapped_dek,
+    )?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"hybrid-pqc-recipient:");
+    hasher.update(recipient_pk.to_bytes());
+    let recipient_id = hasher.finalize()[..16].to_vec();
+
+    Ok(RecipientSlot {
+        recipient_id,
+        slot_type: SlotType::HybridPqc,
+        ephemeral_pubkey: ct.to_bytes(),
+        kdf_salt: [0u8; 16],
+        wrapped_dek,
+        extra_params: Vec::new(),
+    })
+}
+
+/// Unwrap a DEK from a `SlotType::HybridPqc` recipient slot using a recipient's hybrid secret key.
+///
+/// # Errors
+/// Returns `CoreError::AuthFailure` if the key does not match or the slot is corrupted.
+pub fn unwrap_dek_from_hybrid_slot(
+    slot: &RecipientSlot,
+    sk: &HybridSecretKey,
+) -> Result<SecretKey> {
+    if slot.slot_type != SlotType::HybridPqc {
+        return Err(CoreError::AuthFailure);
+    }
+
+    let ct = HybridCiphertext::from_bytes(&slot.ephemeral_pubkey)?;
+    let kek = HybridKem::decapsulate_hybrid(sk, &ct)?;
+
+    let cipher = create_cipher(CipherSuite::Aes256Gcm, &kek);
+    let mut buffer = Zeroizing::new(slot.wrapped_dek.clone());
+    cipher.decrypt(&HYBRID_DEK_WRAP_NONCE, HYBRID_DEK_WRAP_AAD, &mut buffer)?;
+
+    if buffer.len() != 32 {
+        return Err(CoreError::AuthFailure);
+    }
+
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&buffer);
+    Ok(SecretKey::new(*key))
+}
+
+/// Search all `SlotType::HybridPqc` slots in a container header and unwrap the DEK.
+///
+/// # Errors
+/// Returns `CoreError::AuthFailure` if no hybrid slot can be unlocked with `sk`.
+pub fn unwrap_from_header_with_hybrid(
+    header: &ContainerHeader,
+    sk: &HybridSecretKey,
+) -> Result<SecretKey> {
+    for slot in &header.recipients {
+        if slot.slot_type == SlotType::HybridPqc {
+            if let Ok(dek) = unwrap_dek_from_hybrid_slot(slot, sk) {
+                return Ok(dek);
+            }
+        }
+    }
+    Err(CoreError::AuthFailure)
 }
 
 #[cfg(test)]
@@ -425,5 +570,42 @@ mod tests {
         let unwrapped = dec_provider.unwrap_key(&wrapped).unwrap();
 
         assert_eq!(dek, unwrapped);
+    }
+
+    #[test]
+    fn test_hybrid_pqc_recipient_slot_and_formatting_roundtrip() {
+        let (pk, sk) = HybridKem::generate_keypair();
+        let pk_str = format_hybrid_public_key(&pk);
+        let sk_str = format_hybrid_secret_key(&sk);
+
+        assert!(pk_str.starts_with("epkg-pq-pub:"));
+        assert!(sk_str.starts_with("epkg-pq-sec:"));
+
+        let parsed_pk = parse_hybrid_public_key(&pk_str).unwrap();
+        let parsed_sk = parse_hybrid_secret_key(&sk_str).unwrap();
+        assert_eq!(parsed_pk, pk);
+
+        let dek = SecretKey::generate();
+        let slot = wrap_dek_for_hybrid_slot(&dek, &parsed_pk).unwrap();
+        assert_eq!(slot.slot_type, SlotType::HybridPqc);
+        assert_eq!(slot.ephemeral_pubkey.len(), HYBRID_CT_LEN);
+
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            64 * 1024,
+            Vec::new(),
+            [0u8; 16],
+            1024,
+            1,
+            1,
+        );
+        header.set_recipients(vec![slot]);
+
+        let recovered = unwrap_from_header_with_hybrid(&header, &parsed_sk).unwrap();
+        assert_eq!(recovered, dek);
+
+        // Unrelated hybrid key must fail
+        let (_, wrong_sk) = HybridKem::generate_keypair();
+        assert!(unwrap_from_header_with_hybrid(&header, &wrong_sk).is_err());
     }
 }

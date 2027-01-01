@@ -4,7 +4,7 @@ Thank you for considering contributing to FerroSeal (`epkg`). Security-critical 
 
 ## Local Development Setup
 
-- Install Rust **1.80+** (`rustup update stable`).
+- Install Rust **1.83+** (`rustup update stable`).
 - Clone the repository and run the workspace checks:
 
 ```bash
@@ -30,7 +30,7 @@ cargo bench -p epkg-core
 
 # Fuzzing (requires nightly + cargo-fuzz)
 cd crates/epkg-core/fuzz
-cargo +nightly fuzz run fuzz_header_parse
+cargo +nightly fuzz run fuzz_container_parser
 ```
 
 ## Security Issues

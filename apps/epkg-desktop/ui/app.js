@@ -39,10 +39,32 @@
     decProgressLabel: document.getElementById('decProgressLabel'),
     decProgressStats: document.getElementById('decProgressStats'),
     decResult: document.getElementById('decResult'),
+    verInput: document.getElementById('verInput'),
+    verPassphrase: document.getElementById('verPassphrase'),
+    verSecretKey: document.getElementById('verSecretKey'),
+    btnVerBrowse: document.getElementById('btnVerBrowse'),
+    btnVerify: document.getElementById('btnVerify'),
+    verResult: document.getElementById('verResult'),
+    rotInput: document.getElementById('rotInput'),
+    rotOutput: document.getElementById('rotOutput'),
+    rotOldPass: document.getElementById('rotOldPass'),
+    rotNewPass: document.getElementById('rotNewPass'),
+    btnRotBrowse: document.getElementById('btnRotBrowse'),
+    btnRotSave: document.getElementById('btnRotSave'),
+    btnRotate: document.getElementById('btnRotate'),
+    rotResult: document.getElementById('rotResult'),
     inspInput: document.getElementById('inspInput'),
     btnInspBrowse: document.getElementById('btnInspBrowse'),
     btnInspect: document.getElementById('btnInspect'),
     inspectOutput: document.getElementById('inspectOutput'),
+    quorumM: document.getElementById('quorumM'),
+    quorumN: document.getElementById('quorumN'),
+    quorumSecretIn: document.getElementById('quorumSecretIn'),
+    quorumSharesOut: document.getElementById('quorumSharesOut'),
+    btnQuorumSplit: document.getElementById('btnQuorumSplit'),
+    btnQuorumReconstruct: document.getElementById('btnQuorumReconstruct'),
+    quorumResult: document.getElementById('quorumResult'),
+    btnGenPqKeys: document.getElementById('btnGenPqKeys'),
     btnGenKeys: document.getElementById('btnGenKeys'),
     keyPublic: document.getElementById('keyPublic'),
     keySecret: document.getElementById('keySecret'),
@@ -101,6 +123,8 @@
     if (!path || !invoke) return;
     if (path.toLowerCase().endsWith(".epkg")) {
       elements.decInput.value = path;
+      elements.verInput.value = path;
+      elements.rotInput.value = path;
       elements.inspInput.value = path;
       switchTab("decrypt");
       return;
@@ -195,6 +219,21 @@
       elements.inspInput.value = path;
       runInspect();
     }
+  });
+
+  elements.btnVerBrowse.addEventListener("click", async () => {
+    const path = await invoke("select_file", { title: "Select .epkg Container to Verify" });
+    if (path) elements.verInput.value = path;
+  });
+
+  elements.btnRotBrowse.addEventListener("click", async () => {
+    const path = await invoke("select_file", { title: "Select .epkg Container to Rotate" });
+    if (path) elements.rotInput.value = path;
+  });
+
+  elements.btnRotSave.addEventListener("click", async () => {
+    const path = await invoke("select_save_file", { title: "Save Rotated Container", defaultName: "rotated.epkg" });
+    if (path) elements.rotOutput.value = path;
   });
 
   function showResult(el, ok, html, revealPath) {
@@ -307,7 +346,7 @@
       return;
     }
     if (!pass && !secretKey) {
-      showResult(resEl, false, "Provide either a passphrase or an X25519 secret key.");
+      showResult(resEl, false, "Provide either a passphrase or a recipient secret key (X25519 or ML-KEM-768).");
       return;
     }
 
@@ -384,6 +423,162 @@
     }
   }
   elements.btnInspect.addEventListener("click", runInspect);
+
+  elements.btnVerify.addEventListener("click", async () => {
+    const inputPath = elements.verInput.value.trim();
+    const pass = elements.verPassphrase.value;
+    const secretKey = elements.verSecretKey.value.trim();
+    const resEl = elements.verResult;
+    resEl.classList.add("hidden");
+
+    if (!inputPath) {
+      showResult(resEl, false, "Please select an .epkg container to verify.");
+      return;
+    }
+    if (!pass && !secretKey) {
+      showResult(resEl, false, "Provide either a passphrase or a recipient secret key.");
+      return;
+    }
+
+    elements.btnVerify.disabled = true;
+    try {
+      const summary = await invoke("verify_container", {
+        request: {
+          input_path: inputPath,
+          passphrase: pass || null,
+          secret_key: secretKey || null,
+          shares: [],
+        },
+      });
+      showResult(
+        resEl,
+        true,
+        `<strong>Integrity verified (zero plaintext written to disk)</strong><br/>` +
+          `Version: <code>v${escapeHtml(summary.container_version)}</code> • ` +
+          `Chunks: <code>${escapeHtml(summary.total_chunks)}</code> • ` +
+          `Ciphertext: <code>${formatBytes(summary.ciphertext_bytes)}</code><br/>` +
+          `Cipher: <code>${escapeHtml(summary.cipher_suite)}</code> • ` +
+          `Compression: <code>${escapeHtml(summary.compression)}</code>`
+      );
+    } catch (err) {
+      showResult(resEl, false, `Verification failed: ${escapeHtml(err)}`);
+    } finally {
+      elements.btnVerify.disabled = false;
+    }
+  });
+
+  elements.btnRotate.addEventListener("click", async () => {
+    const inputPath = elements.rotInput.value.trim();
+    const outputPath = elements.rotOutput.value.trim() || null;
+    const oldPass = elements.rotOldPass.value;
+    const newPass = elements.rotNewPass.value;
+    const resEl = elements.rotResult;
+    resEl.classList.add("hidden");
+
+    if (!inputPath) {
+      showResult(resEl, false, "Please select an .epkg container to rotate.");
+      return;
+    }
+    if (!oldPass || !newPass) {
+      showResult(resEl, false, "Enter both the current passphrase and the new passphrase.");
+      return;
+    }
+
+    elements.btnRotate.disabled = true;
+    try {
+      const summary = await invoke("rotate_container", {
+        request: {
+          input_path: inputPath,
+          output_path: outputPath,
+          old_passphrase: oldPass,
+          new_passphrase: newPass,
+        },
+      });
+      showResult(
+        resEl,
+        true,
+        `<strong>Header-only key rotation succeeded</strong><br/>` +
+          `Output: <code>${escapeHtml(summary.output_path)}</code><br/>` +
+          `Payload stream preserved untouched: <code>${formatBytes(summary.chunk_bytes_copied)}</code>`,
+        summary.output_path
+      );
+    } catch (err) {
+      showResult(resEl, false, `Key rotation failed: ${escapeHtml(err)}`);
+    } finally {
+      elements.btnRotate.disabled = false;
+    }
+  });
+
+  elements.btnQuorumSplit.addEventListener("click", async () => {
+    const m = parseInt(elements.quorumM.value, 10);
+    const n = parseInt(elements.quorumN.value, 10);
+    const secretHex = elements.quorumSecretIn.value.trim() || null;
+    const resEl = elements.quorumResult;
+    resEl.classList.add("hidden");
+
+    try {
+      const resp = await invoke("quorum_split", {
+        request: {
+          threshold_m: m,
+          total_shares_n: n,
+          secret_hex: secretHex,
+        },
+      });
+      elements.quorumSharesOut.value = resp.shares.join("\n");
+      showResult(
+        resEl,
+        true,
+        `<strong>Split secret into ${escapeHtml(resp.threshold_m)}-of-${escapeHtml(resp.total_shares_n)} shares</strong><br/>` +
+          `Master Secret (hex): <code>${escapeHtml(resp.secret_hex)}</code>`
+      );
+    } catch (err) {
+      showResult(resEl, false, `Quorum split failed: ${escapeHtml(err)}`);
+    }
+  });
+
+  elements.btnQuorumReconstruct.addEventListener("click", async () => {
+    const shares = elements.quorumSharesOut.value
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !s.startsWith("#"));
+    const resEl = elements.quorumResult;
+    resEl.classList.add("hidden");
+
+    if (shares.length < 2) {
+      showResult(resEl, false, "Paste at least 2 armored shares (one per line) to reconstruct.");
+      return;
+    }
+
+    try {
+      const resp = await invoke("quorum_reconstruct", {
+        request: { shares },
+      });
+      showResult(
+        resEl,
+        true,
+        `<strong>Secret reconstructed from ${escapeHtml(resp.shares_used)} shares</strong><br/>` +
+          `Recovered Secret (hex): <code>${escapeHtml(resp.secret_hex)}</code>`
+      );
+    } catch (err) {
+      showResult(resEl, false, `Reconstruction failed: ${escapeHtml(err)}`);
+    }
+  });
+
+  elements.btnGenPqKeys.addEventListener("click", async () => {
+    const resEl = elements.keyResult;
+    try {
+      const kp = await invoke("generate_pq_keypair");
+      elements.keyPublic.value = kp.public_key;
+      elements.keySecret.value = kp.secret_key;
+      showResult(
+        resEl,
+        true,
+        "Generated fresh Hybrid Post-Quantum (X25519 + ML-KEM-768) keypair in memory. Store the secret key securely."
+      );
+    } catch (err) {
+      showResult(resEl, false, `Post-quantum key generation failed: ${escapeHtml(err)}`);
+    }
+  });
 
   elements.btnGenKeys.addEventListener("click", async () => {
     const resEl = elements.keyResult;

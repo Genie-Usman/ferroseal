@@ -8,6 +8,7 @@ use crate::compress::CompressionAlgorithm;
 use crate::crypto::{compute_header_mac, verify_header_mac, CipherSuite};
 use crate::error::{CoreError, Result};
 use crate::memory::SecretKey;
+use rand::rngs::OsRng;
 use rand::RngCore;
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -160,8 +161,8 @@ impl ContainerHeader {
     ) -> Self {
         let mut file_id = [0u8; 16];
         let mut base_iv = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut file_id);
-        rand::thread_rng().fill_bytes(&mut base_iv);
+        OsRng.fill_bytes(&mut file_id);
+        OsRng.fill_bytes(&mut base_iv);
 
         let default_slot = RecipientSlot {
             recipient_id: kdf_salt.to_vec(),

@@ -1,6 +1,7 @@
 //! Decryption command implementation.
 
 use crate::cli::DecryptArgs;
+use crate::commands::{parse_identity_file, unwrap_dek_from_header};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use epkg_core::format::{find_sfx_trailer, ContainerHeader};
@@ -12,11 +13,9 @@ use std::path::{Path, PathBuf};
 
 /// Execute the decryption subcommand.
 pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<()> {
-    // 1. Resolve Identity Key, Quorum Shares, or Passphrase
-    let secret_key = if let Some(ref id_path) = args.identity {
-        let content = std::fs::read_to_string(id_path)
-            .with_context(|| format!("Failed to read identity file: {:?}", id_path))?;
-        Some(epkg_local_kms::parse_secret_key(&content)?)
+    // 1. Resolve Identity Key (X25519 or Hybrid ML-KEM-768), Quorum Shares, or Passphrase
+    let identity = if let Some(ref id_path) = args.identity {
+        Some(parse_identity_file(id_path)?)
     } else {
         None
     };
@@ -40,7 +39,7 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
         Some(collected_shares.as_slice())
     };
 
-    let has_non_pass_cred = secret_key.is_some() || shares_opt.is_some();
+    let has_non_pass_cred = identity.is_some() || shares_opt.is_some();
 
     let passphrase = if has_non_pass_cred
         && args.passphrase.is_none()
@@ -56,6 +55,8 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
         )?)
     };
 
+    let resolved_output = args.resolved_output().cloned();
+
     // 2. Handle Recursive Directory Decryption
     if let Some(ref input_path) = args.input {
         if input_path.is_dir() {
@@ -65,12 +66,13 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                     input_path
                 );
             }
-            let pass = passphrase.as_deref().unwrap_or("DefaultPassphrase");
-            let output_dir = args.output.unwrap_or_else(|| input_path.clone());
+            let output_dir = resolved_output.unwrap_or_else(|| input_path.clone());
             return crate::batch::decrypt_directory(
                 input_path,
                 &output_dir,
-                pass,
+                passphrase.as_deref(),
+                identity.as_ref(),
+                shares_opt,
                 json_mode,
                 quiet_mode,
             );
@@ -78,7 +80,7 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
     }
 
     // 3. Stream Decryption
-    let (header, bytes_decrypted, in_label, out_label) = match (&args.input, &args.output) {
+    let (header, bytes_decrypted, in_label, out_label) = match (&args.input, &resolved_output) {
         (Some(in_path), out_opt) => {
             let mut in_file = File::open(in_path)
                 .with_context(|| format!("Failed to open encrypted file: {:?}", in_path))?;
@@ -97,22 +99,16 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             in_file.seek(SeekFrom::Start(payload_offset))?;
             let mut reader = BufReader::new(in_file);
 
-            // Step A: Peek header without MAC verification to obtain recipient slots
-            let mut peek_buf = vec![0u8; 4096];
-            let n = reader.read(&mut peek_buf)?;
-            let unverified_header =
-                ContainerHeader::read_from(&mut Cursor::new(&peek_buf[..n]), None)
-                    .context("Failed to parse .epkg container header")?;
+            // Step A: Parse full length-prefixed header without arbitrary buffer truncation
+            let unverified_header = ContainerHeader::read_from(&mut reader, None)
+                .context("Failed to parse .epkg container header")?;
 
             // Step B: Unwrap DEK using available recipient key / passphrase
-            let dek = epkg_local_kms::MultiRecipientEnvelope::unwrap_from_header(
+            let dek = unwrap_dek_from_header(
                 &unverified_header,
                 passphrase.as_deref(),
-                secret_key.as_ref(),
+                identity.as_ref(),
                 shares_opt,
-            )
-            .context(
-                "Failed to unwrap DEK — incorrect passphrase/identity key or corrupted container",
             )?;
 
             // Determine output path
@@ -173,14 +169,11 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             let unverified_header = ContainerHeader::read_from(&mut Cursor::new(&all_data), None)
                 .context("Failed to parse .epkg container header from stdin")?;
 
-            let dek = epkg_local_kms::MultiRecipientEnvelope::unwrap_from_header(
+            let dek = unwrap_dek_from_header(
                 &unverified_header,
                 passphrase.as_deref(),
-                secret_key.as_ref(),
+                identity.as_ref(),
                 shares_opt,
-            )
-            .context(
-                "Failed to unwrap DEK — incorrect passphrase/identity key or corrupted container",
             )?;
 
             let out_file = File::create(out_path)
@@ -201,14 +194,11 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             let unverified_header = ContainerHeader::read_from(&mut Cursor::new(&all_data), None)
                 .context("Failed to parse .epkg container header from stdin")?;
 
-            let dek = epkg_local_kms::MultiRecipientEnvelope::unwrap_from_header(
+            let dek = unwrap_dek_from_header(
                 &unverified_header,
                 passphrase.as_deref(),
-                secret_key.as_ref(),
+                identity.as_ref(),
                 shares_opt,
-            )
-            .context(
-                "Failed to unwrap DEK — incorrect passphrase/identity key or corrupted container",
             )?;
 
             let mut writer = stdout().lock();

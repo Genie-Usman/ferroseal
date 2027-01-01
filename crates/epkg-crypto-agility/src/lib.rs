@@ -20,9 +20,11 @@ pub mod traits;
 
 pub use future_slots::{AlgorithmSlotDescriptor, FalconSignatureSlot, HqcKemSlot, MlKem1024Slot};
 pub use hybrid_kem::{
-    HybridCiphertext, HybridKem, HybridPqcProvider, HybridPublicKey, HybridSecretKey,
-    HYBRID_CT_LEN, HYBRID_PK_LEN, HYBRID_SK_LEN, ML_KEM_768_CT_LEN, ML_KEM_768_PK_LEN,
-    ML_KEM_768_SK_LEN,
+    format_hybrid_public_key, format_hybrid_secret_key, parse_hybrid_public_key,
+    parse_hybrid_secret_key, unwrap_dek_from_hybrid_slot, unwrap_from_header_with_hybrid,
+    wrap_dek_for_hybrid_slot, HybridCiphertext, HybridKem, HybridPqcProvider, HybridPublicKey,
+    HybridSecretKey, HYBRID_CT_LEN, HYBRID_PK_LEN, HYBRID_SK_LEN, ML_KEM_768_CT_LEN,
+    ML_KEM_768_PK_LEN, ML_KEM_768_SK_LEN,
 };
 pub use profile::{CryptoProfile, SecurityLevel};
 pub use registry::AlgorithmRegistry;

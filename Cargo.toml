@@ -27,6 +27,7 @@ undocumented_unsafe_blocks = "warn"
 # Workspace Crates
 epkg-core = { path = "crates/epkg-core", version = "0.1.0" }
 epkg-local-kms = { path = "crates/epkg-local-kms", version = "0.1.0" }
+epkg-crypto-agility = { path = "crates/epkg-crypto-agility", version = "0.1.0" }
 
 # Tauri Desktop Framework
 tauri-build = { version = "2.1", features = [] }
@@ -80,6 +81,18 @@ hex = "0.4"
 criterion = { version = "0.5", features = ["async_tokio"] }
 proptest = "1.6"
 tempfile = "3.17"
+
+[profile.test.package.argon2]
+opt-level = 2
+
+[profile.test.package.aes-gcm]
+opt-level = 2
+
+[profile.test.package.chacha20poly1305]
+opt-level = 2
+
+[profile.test.package.ml-kem]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

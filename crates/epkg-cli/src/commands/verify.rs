@@ -1,22 +1,21 @@
 //! Verification command implementation.
 
 use crate::cli::VerifyArgs;
+use crate::commands::{parse_identity_file, unwrap_dek_from_header};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use epkg_core::format::{find_sfx_trailer, ContainerHeader};
 use epkg_core::stream::{ParallelConfig, ParallelStreamVerifier, SyncVerifier};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs::File;
-use std::io::{stdin, BufReader, Cursor, IsTerminal, Read, Seek, SeekFrom};
+use std::io::{stdin, BufReader, IsTerminal, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Execute the verification subcommand.
 pub fn execute(args: VerifyArgs, json_mode: bool, quiet_mode: bool) -> Result<()> {
-    // 1. Resolve Identity Key, Quorum Shares, or Passphrase
-    let secret_key = if let Some(ref id_path) = args.identity {
-        let content = std::fs::read_to_string(id_path)
-            .with_context(|| format!("Failed to read identity file: {:?}", id_path))?;
-        Some(epkg_local_kms::parse_secret_key(&content)?)
+    // 1. Resolve Identity Key (X25519 or Hybrid ML-KEM-768), Quorum Shares, or Passphrase
+    let identity = if let Some(ref id_path) = args.identity {
+        Some(parse_identity_file(id_path)?)
     } else {
         None
     };
@@ -40,7 +39,7 @@ pub fn execute(args: VerifyArgs, json_mode: bool, quiet_mode: bool) -> Result<()
         Some(collected_shares.as_slice())
     };
 
-    let has_non_pass_cred = secret_key.is_some() || shares_opt.is_some();
+    let has_non_pass_cred = identity.is_some() || shares_opt.is_some();
 
     let passphrase = if has_non_pass_cred
         && args.passphrase.is_none()
@@ -74,20 +73,17 @@ pub fn execute(args: VerifyArgs, json_mode: bool, quiet_mode: bool) -> Result<()
     in_file.seek(SeekFrom::Start(payload_offset))?;
     let mut reader = BufReader::new(in_file);
 
-    // 3. Peek Header to extract recipient slots
-    let mut peek_buf = vec![0u8; 4096];
-    let n = reader.read(&mut peek_buf)?;
-    let unverified_header = ContainerHeader::read_from(&mut Cursor::new(&peek_buf[..n]), None)
+    // 3. Parse full length-prefixed header without arbitrary buffer truncation
+    let unverified_header = ContainerHeader::read_from(&mut reader, None)
         .context("Failed to parse .epkg container header")?;
 
     // 4. Derive KEK and unwrap DEK
-    let dek = epkg_local_kms::MultiRecipientEnvelope::unwrap_from_header(
+    let dek = unwrap_dek_from_header(
         &unverified_header,
         passphrase.as_deref(),
-        secret_key.as_ref(),
+        identity.as_ref(),
         shares_opt,
-    )
-    .context("Failed to unwrap DEK — incorrect passphrase/identity key or corrupted container")?;
+    )?;
 
     // 5. Setup Non-Decrypting Verification Stream
     let mut in_file = File::open(&args.input)?;

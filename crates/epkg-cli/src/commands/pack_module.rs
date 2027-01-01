@@ -1,6 +1,7 @@
 //! Pack-module command: packages a Python package or Node module directory into an in-memory loadable .epkg archive.
 
 use crate::cli::{CipherArg, PackModuleArgs};
+use crate::commands::{collect_recipients, wrap_recipient_slot};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use epkg_core::crypto::CipherSuite;
@@ -30,7 +31,8 @@ pub fn execute(args: PackModuleArgs, json_mode: bool, quiet_mode: bool) -> Resul
         CipherArg::ChaCha20Poly1305 => CipherSuite::ChaCha20Poly1305,
     };
 
-    let has_recipients = !args.recipients.is_empty() || args.create_quorum.is_some();
+    let parsed_recipients = collect_recipients(&args.recipients, &args.recipient_files)?;
+    let has_recipients = !parsed_recipients.is_empty() || args.create_quorum.is_some();
 
     // 2. Resolve Passphrase if provided or if no recipients/quorum are specified
     let passphrase = if has_recipients
@@ -92,10 +94,8 @@ pub fn execute(args: PackModuleArgs, json_mode: bool, quiet_mode: bool) -> Resul
         (Vec::new(), [0u8; 16])
     };
 
-    for recipient_str in &args.recipients {
-        let pk = epkg_local_kms::parse_public_key(recipient_str)?;
-        let slot = epkg_local_kms::MultiRecipientEnvelope::wrap_for_x25519(&dek, &pk)?;
-        recipient_slots.push(slot);
+    for recipient in &parsed_recipients {
+        recipient_slots.push(wrap_recipient_slot(&dek, recipient)?);
     }
 
     let mut quorum_slot_opt = None;

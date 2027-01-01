@@ -65,14 +65,23 @@ code, .mono {
 }
 
 .brand-mark {
-  width: 38px;
-  height: 38px;
-  border-radius: 9px;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
   background: rgba(16, 185, 129, 0.14);
   border: 1px solid rgba(16, 185, 129, 0.35);
   color: var(--accent);
   display: grid;
   place-items: center;
+  overflow: hidden;
+  padding: 2px;
+}
+
+.brand-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  image-rendering: pixelated;
 }
 
 .brand-name {
@@ -209,6 +218,8 @@ code, .mono {
 
 input[type="text"],
 input[type="password"],
+input[type="number"],
+textarea,
 select {
   width: 100%;
   background: var(--bg);
@@ -222,7 +233,14 @@ select {
   transition: border-color 0.15s;
 }
 
-input:focus, select:focus {
+textarea {
+  resize: vertical;
+  min-height: 88px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+input:focus, textarea:focus, select:focus {
   border-color: var(--border-focus);
 }
 

@@ -1,10 +1,14 @@
 //! Integration tests for epkg-desktop core command handlers and streaming workflows.
 
 use epkg_desktop_lib::commands::{
-    execute_decryption_core, execute_encryption_core, generate_keypair, get_hardware_info,
-    inspect_container,
+    execute_decryption_core, execute_encryption_core, execute_rotation_core,
+    execute_verification_core, generate_keypair, generate_pq_keypair, get_hardware_info,
+    inspect_container, quorum_reconstruct, quorum_split,
 };
-use epkg_desktop_lib::types::{DecryptRequest, EncryptRequest, ProgressEventPayload};
+use epkg_desktop_lib::types::{
+    DecryptRequest, EncryptRequest, ProgressEventPayload, QuorumReconstructRequest,
+    QuorumSplitRequest, RotateRequest, VerifyRequest,
+};
 use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +94,7 @@ fn test_desktop_encrypt_decrypt_passphrase() {
         passphrase: Some("TestDesktopPassword2026!".into()),
         key_file_path: None,
         secret_key: None,
+        shares: vec![],
     };
 
     let dec_summary = execute_decryption_core("job-2", &cancel_flag, dec_req, None)
@@ -150,6 +155,7 @@ fn test_desktop_multi_recipient_x25519() {
         passphrase: None,
         key_file_path: None,
         secret_key: Some(bob.secret_key),
+        shares: vec![],
     };
 
     let dec_summary = execute_decryption_core("job-4", &cancel_flag, dec_req, None)
@@ -158,6 +164,181 @@ fn test_desktop_multi_recipient_x25519() {
 
     let dec_bytes = std::fs::read(&dec_path).unwrap();
     assert_eq!(dec_bytes, test_data);
+}
+
+#[test]
+fn test_desktop_hybrid_pqc_ml_kem_768_roundtrip() {
+    let tmp = tempdir().expect("tempdir creation");
+    let in_path = tmp.path().join("pq_archive.bin");
+    let out_path = tmp.path().join("pq_archive.bin.epkg");
+    let dec_path = tmp.path().join("pq_archive.dec");
+
+    let test_data = b"FerroSeal Desktop Post-Quantum ML-KEM-768 + X25519 Test Payload";
+    std::fs::write(&in_path, test_data).unwrap();
+
+    let alice_pq = generate_pq_keypair().expect("PQ keypair generation should succeed");
+    assert!(alice_pq.public_key.starts_with("epkg-pq-pub:"));
+    assert!(alice_pq.secret_key.starts_with("epkg-pq-sec:"));
+
+    let eve_pq = generate_pq_keypair().unwrap();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    let req = EncryptRequest {
+        input_path: in_path.to_str().unwrap().to_string(),
+        output_path: Some(out_path.to_str().unwrap().to_string()),
+        passphrase: None,
+        key_file_path: None,
+        recipients: vec![alice_pq.public_key.clone()],
+        cipher: "Aes256Gcm".into(),
+        compress: "zstd".into(),
+        compress_level: 3,
+        chunk_size: 64 * 1024,
+        kdf_memory_kib: 1024,
+        kdf_iterations: 1,
+        kdf_parallelism: 1,
+        threads: None,
+        is_sfx: false,
+        sfx_inno: false,
+        app_icon_path: None,
+    };
+
+    let summary = execute_encryption_core("job-pq-1", &cancel_flag, req, None)
+        .expect("Desktop PQ encryption should succeed");
+    assert_eq!(summary.recipient_count, 1);
+
+    let inspection = inspect_container(out_path.to_str().unwrap().to_string()).unwrap();
+    assert_eq!(inspection.recipient_slots.len(), 1);
+    assert!(inspection.recipient_slots[0]
+        .slot_type
+        .contains("ML-KEM-768"));
+
+    // Decrypt with Alice's PQ secret key
+    let dec_req = DecryptRequest {
+        input_path: out_path.to_str().unwrap().to_string(),
+        output_path: Some(dec_path.to_str().unwrap().to_string()),
+        passphrase: None,
+        key_file_path: None,
+        secret_key: Some(alice_pq.secret_key),
+        shares: vec![],
+    };
+    let dec_summary = execute_decryption_core("job-pq-2", &cancel_flag, dec_req, None)
+        .expect("Desktop PQ decryption should succeed");
+    assert_eq!(dec_summary.bytes_decrypted, test_data.len() as u64);
+    assert_eq!(std::fs::read(&dec_path).unwrap(), test_data);
+
+    // Unauthorized PQ key must fail
+    let bad_req = DecryptRequest {
+        input_path: out_path.to_str().unwrap().to_string(),
+        output_path: Some(tmp.path().join("bad.dec").to_str().unwrap().to_string()),
+        passphrase: None,
+        key_file_path: None,
+        secret_key: Some(eve_pq.secret_key),
+        shares: vec![],
+    };
+    assert!(execute_decryption_core("job-pq-3", &cancel_flag, bad_req, None).is_err());
+}
+
+#[test]
+fn test_desktop_verify_rotate_and_quorum_workflows() {
+    let tmp = tempdir().expect("tempdir creation");
+    let in_path = tmp.path().join("verify_rotate.bin");
+    let epkg_path = tmp.path().join("verify_rotate.epkg");
+    let dec_path = tmp.path().join("verify_rotate.dec");
+
+    let payload = b"FerroSeal Desktop Verify + In-Place Rotate + Shamir Quorum Test";
+    std::fs::write(&in_path, payload).unwrap();
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    execute_encryption_core(
+        "job-vr-1",
+        &cancel_flag,
+        EncryptRequest {
+            input_path: in_path.to_str().unwrap().to_string(),
+            output_path: Some(epkg_path.to_str().unwrap().to_string()),
+            passphrase: Some("OldDesktopPass1!".into()),
+            key_file_path: None,
+            recipients: vec![],
+            cipher: "Aes256Gcm".into(),
+            compress: "zstd".into(),
+            compress_level: 3,
+            chunk_size: 64 * 1024,
+            kdf_memory_kib: 1024,
+            kdf_iterations: 1,
+            kdf_parallelism: 1,
+            threads: Some(1),
+            is_sfx: false,
+            sfx_inno: false,
+            app_icon_path: None,
+        },
+        None,
+    )
+    .expect("encrypt should succeed");
+
+    // 1. Verify container without writing plaintext
+    let ver = execute_verification_core(VerifyRequest {
+        input_path: epkg_path.to_str().unwrap().to_string(),
+        passphrase: Some("OldDesktopPass1!".into()),
+        secret_key: None,
+        shares: vec![],
+    })
+    .expect("verification should succeed");
+    assert!(ver.valid);
+    assert_eq!(ver.total_chunks, 1);
+
+    // 2. Rotate in-place
+    let rot = execute_rotation_core(RotateRequest {
+        input_path: epkg_path.to_str().unwrap().to_string(),
+        output_path: None,
+        old_passphrase: "OldDesktopPass1!".into(),
+        new_passphrase: "NewDesktopPass2!".into(),
+    })
+    .expect("in-place rotation should succeed");
+    assert!(rot.chunk_bytes_copied > 0);
+
+    // Old passphrase must fail verify; new passphrase must succeed decrypt
+    assert!(execute_verification_core(VerifyRequest {
+        input_path: epkg_path.to_str().unwrap().to_string(),
+        passphrase: Some("OldDesktopPass1!".into()),
+        secret_key: None,
+        shares: vec![],
+    })
+    .is_err());
+
+    execute_decryption_core(
+        "job-vr-2",
+        &cancel_flag,
+        DecryptRequest {
+            input_path: epkg_path.to_str().unwrap().to_string(),
+            output_path: Some(dec_path.to_str().unwrap().to_string()),
+            passphrase: Some("NewDesktopPass2!".into()),
+            key_file_path: None,
+            secret_key: None,
+            shares: vec![],
+        },
+        None,
+    )
+    .expect("decrypt with rotated passphrase should succeed");
+    assert_eq!(std::fs::read(&dec_path).unwrap(), payload);
+
+    // 3. Shamir 3-of-5 split & reconstruct
+    let split = quorum_split(QuorumSplitRequest {
+        threshold_m: 3,
+        total_shares_n: 5,
+        secret_hex: None,
+    })
+    .expect("quorum split should succeed");
+    assert_eq!(split.shares.len(), 5);
+
+    let rec = quorum_reconstruct(QuorumReconstructRequest {
+        shares: vec![
+            split.shares[0].clone(),
+            split.shares[2].clone(),
+            split.shares[4].clone(),
+        ],
+    })
+    .expect("quorum reconstruct should succeed");
+    assert_eq!(rec.secret_hex, split.secret_hex);
+    assert_eq!(rec.shares_used, 3);
 }
 
 #[test]

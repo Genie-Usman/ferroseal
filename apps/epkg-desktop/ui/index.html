@@ -23,10 +23,7 @@
     <header class="topbar">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-            <path d="m9 12 2 2 4-4"/>
-          </svg>
+          <img src="assets/icon.png" alt="FerroSeal" />
         </div>
         <div>
           <div class="brand-name">FerroSeal <span class="badge-format">.epkg</span></div>
@@ -43,7 +40,10 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="encrypt" type="button" role="tab">Encrypt</button>
       <button class="tab" data-tab="decrypt" type="button" role="tab">Decrypt</button>
+      <button class="tab" data-tab="verify" type="button" role="tab">Verify</button>
+      <button class="tab" data-tab="rotate" type="button" role="tab">Rotate</button>
       <button class="tab" data-tab="inspect" type="button" role="tab">Inspect</button>
+      <button class="tab" data-tab="quorum" type="button" role="tab">Quorum</button>
       <button class="tab" data-tab="keys" type="button" role="tab">Keys</button>
     </nav>
 
@@ -85,8 +85,8 @@
           </div>
 
           <div class="field">
-            <label for="encRecipients">Additional Recipients (optional, comma-separated X25519 public keys)</label>
-            <input id="encRecipients" type="text" placeholder="epkg1..." autocomplete="off" />
+            <label for="encRecipients">Additional Recipients (optional, comma-separated X25519 or ML-KEM-768 public keys)</label>
+            <input id="encRecipients" type="text" placeholder="epkg-pq-pub:... or epkg-pub:..." autocomplete="off" />
           </div>
 
           <div class="grid-3">
@@ -161,8 +161,8 @@
               <input id="decPassphrase" type="password" placeholder="Container passphrase" autocomplete="off" />
             </div>
             <div class="field">
-              <label for="decSecretKey">Or X25519 Secret Key (optional)</label>
-              <input id="decSecretKey" type="password" placeholder="epkg-sec1..." autocomplete="off" />
+              <label for="decSecretKey">Or Recipient Secret Key (X25519 or ML-KEM-768)</label>
+              <input id="decSecretKey" type="password" placeholder="epkg-pq-sec:... or epkg-sec:..." autocomplete="off" />
             </div>
           </div>
 
@@ -180,6 +180,84 @@
           </div>
 
           <div class="result-box hidden" id="decResult"></div>
+        </div>
+      </section>
+
+      <!-- VERIFY -->
+      <section class="panel" id="panel-verify">
+        <div class="panel-head">
+          <h1>Zero-Disk-Write Verification</h1>
+          <p>Authenticate Header-MAC and every AEAD chunk tag in memory without writing plaintext to disk.</p>
+        </div>
+
+        <div class="card">
+          <div class="field">
+            <label for="verInput">Encrypted Container (.epkg)</label>
+            <div class="input-row">
+              <input id="verInput" type="text" placeholder="Select an .epkg file to verify..." readonly />
+              <button class="btn secondary" id="btnVerBrowse" type="button">Browse</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="verPassphrase">Passphrase</label>
+              <input id="verPassphrase" type="password" placeholder="Container passphrase" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="verSecretKey">Or Recipient Secret Key (X25519 or ML-KEM-768)</label>
+              <input id="verSecretKey" type="password" placeholder="epkg-pq-sec:... or epkg-sec:..." autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="actions">
+            <button class="btn primary" id="btnVerify" type="button">Verify Integrity</button>
+          </div>
+
+          <div class="result-box hidden" id="verResult"></div>
+        </div>
+      </section>
+
+      <!-- ROTATE -->
+      <section class="panel" id="panel-rotate">
+        <div class="panel-head">
+          <h1>Header-Only Key Rotation</h1>
+          <p>Re-wrap the container DEK under a new passphrase and recompute Header-MAC without re-encrypting payload chunks.</p>
+        </div>
+
+        <div class="card">
+          <div class="field">
+            <label for="rotInput">Container File (.epkg)</label>
+            <div class="input-row">
+              <input id="rotInput" type="text" placeholder="Select an .epkg container..." readonly />
+              <button class="btn secondary" id="btnRotBrowse" type="button">Browse</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="rotOutput">Output Path (optional — leave blank to rotate in-place)</label>
+            <div class="input-row">
+              <input id="rotOutput" type="text" placeholder="Leave empty for atomic in-place rotation" />
+              <button class="btn secondary" id="btnRotSave" type="button">Save As</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="rotOldPass">Current Passphrase</label>
+              <input id="rotOldPass" type="password" placeholder="Current passphrase" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="rotNewPass">New Passphrase</label>
+              <input id="rotNewPass" type="password" placeholder="New passphrase" autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="actions">
+            <button class="btn primary" id="btnRotate" type="button">Rotate Container Key</button>
+          </div>
+
+          <div class="result-box hidden" id="rotResult"></div>
         </div>
       </section>
 
@@ -204,16 +282,58 @@
         </div>
       </section>
 
+      <!-- QUORUM -->
+      <section class="panel" id="panel-quorum">
+        <div class="panel-head">
+          <h1>Shamir M-of-N Break-Glass Quorum</h1>
+          <p>Split a 256-bit recovery secret into M-of-N threshold shares over GF(256) or reconstruct it offline.</p>
+        </div>
+
+        <div class="card">
+          <div class="grid-2">
+            <div class="field">
+              <label for="quorumM">Threshold (M required)</label>
+              <input id="quorumM" type="number" min="2" max="255" value="3" />
+            </div>
+            <div class="field">
+              <label for="quorumN">Total Shares (N minted)</label>
+              <input id="quorumN" type="number" min="2" max="255" value="5" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="quorumSecretIn">Optional 32-Byte Hex Secret (leave blank to generate random)</label>
+            <input id="quorumSecretIn" type="text" class="mono" placeholder="64 hex chars (optional)" autocomplete="off" />
+          </div>
+
+          <div class="actions" style="margin-top: 8px;">
+            <button class="btn primary" id="btnQuorumSplit" type="button">Split into Shares</button>
+          </div>
+
+          <div class="field" style="margin-top: 16px;">
+            <label for="quorumSharesOut">Armored Recovery Shares (paste M shares below to reconstruct)</label>
+            <textarea id="quorumSharesOut" placeholder="One armored share per line..."></textarea>
+          </div>
+
+          <div class="actions" style="margin-top: 8px;">
+            <button class="btn secondary" id="btnQuorumReconstruct" type="button">Reconstruct Secret from Shares</button>
+          </div>
+
+          <div class="result-box hidden" id="quorumResult"></div>
+        </div>
+      </section>
+
       <!-- KEYS -->
       <section class="panel" id="panel-keys">
         <div class="panel-head">
-          <h1>X25519 Recipient Keys</h1>
-          <p>Generate asymmetric keypairs locally using OS CSPRNG for multi-recipient encryption slots.</p>
+          <h1>Recipient Keys (Post-Quantum &amp; Classical)</h1>
+          <p>Generate Hybrid <code>X25519 + ML-KEM-768</code> (FIPS 203) or classical <code>X25519</code> keypairs locally using OS CSPRNG.</p>
         </div>
 
         <div class="card">
           <div class="actions" style="margin-top: 0;">
-            <button class="btn primary" id="btnGenKeys" type="button">Generate New Keypair</button>
+            <button class="btn primary" id="btnGenPqKeys" type="button">Generate Post-Quantum Keypair (ML-KEM-768)</button>
+            <button class="btn secondary" id="btnGenKeys" type="button">Generate Classical X25519 Keypair</button>
           </div>
 
           <div class="field" style="margin-top: 18px;">

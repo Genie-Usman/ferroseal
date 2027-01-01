@@ -1,6 +1,6 @@
-# `.epkg` Container Format Specification (v1)
+# `.epkg` Container Format Specification (v3)
 
-This document specifies the binary wire format and cryptographic constructions implemented by `epkg-core` and `epkg-crypto-agility`.
+This document specifies the binary wire format (`EPKG_VERSION = 3`) and cryptographic constructions implemented by `epkg-core`, `epkg-local-kms`, and `epkg-crypto-agility`.
 
 ---
 
@@ -9,38 +9,41 @@ This document specifies the binary wire format and cryptographic constructions i
 | Role | Algorithm | Parameters |
 | :--- | :--- | :--- |
 | Symmetric AEAD | `AES-256-GCM` or `ChaCha20-Poly1305` | 256-bit DEK, 96-bit derived nonce, 128-bit auth tag |
-| Password KDF | `Argon2id` | Default: `m = 65536 KiB`, `t = 3`, `p = 4`, 16-byte random salt |
-| Classical Key Agreement | `X25519` | Ephemeral-static ECDH |
-| Post-Quantum KEM | `ML-KEM-768` (NIST FIPS 203) | 1184-byte public key, 1088-byte ciphertext, 32-byte shared secret |
-| Hybrid Combiner | `HKDF-SHA256` | Combines `SS_X25519 || SS_ML_KEM` with domain separation |
-| Header Integrity | `HMAC-SHA256` | Key derived from DEK via domain-separated KDF |
-| Compression | `Zstd` (optional) | Per-chunk or stream compression prior to encryption |
+| Password KDF | `Argon2id` | Default: `m = 65536 KiB`, `t = 3`, `p = 4`, 16-byte random salt (`OsRng`) |
+| Classical Key Agreement | `X25519` | Ephemeral-static ECDH + HKDF-SHA256 (`epkg-x25519-slot-kek-v1`) |
+| Post-Quantum KEM | `ML-KEM-768` (NIST FIPS 203) | 1,184-byte encapsulation key, 1,088-byte ciphertext, 32-byte shared secret |
+| Hybrid Combiner | `HKDF-SHA256` | `IKM = SS_X25519 \|\| SS_ML_KEM`, `salt = HybridCiphertext`, `info = "epkg-hybrid-pqc-kem-v1"` |
+| Header Integrity | `HMAC-SHA256` | Key derived via `HMAC-SHA256(DEK, "epkg-v3-header-mac-key")`; constant-time check |
+| Compression | `Zstd` (optional) | Per-chunk compression prior to encryption (`0x00` raw / `0x01 || u32 BE orig_len` zstd) |
 | Quorum Recovery | Shamir's Secret Sharing | `GF(256)` threshold `M-of-N` (`M >= 2`, `N >= M`) |
 
 ---
 
 ## 2. Container Layout
 
-An `.epkg` file is a linear sequence of four authenticated regions:
+An `.epkg` v3 file is a linear sequence of a length-prefixed Protobuf header followed by length-prefixed AEAD chunks. All binary framing integers are **Big-Endian** unless explicitly noted.
 
 ```text
 Offset 0
-+-----------------------------------------------------------+
-| 1. Preamble & Magic: "EPKG" (4B) | Version u16 LE (2B)    |
-+-----------------------------------------------------------+
-| 2. Header Length (u32 LE) | Serialized Protobuf Header    |
-|    (Cipher, Compression, ChunkSize, FileID, KDF params,   |
-|     RecipientSlots[], QuorumSlot?, CustomMetadata)        |
-+-----------------------------------------------------------+
-| 3. Header-MAC (32B HMAC-SHA256 over canonical header)     |
-+-----------------------------------------------------------+
-| 4. Encrypted Chunk Stream (0 .. N chunks)                 |
-|    Each chunk:                                            |
-|      - Chunk Header (index, flags, ciphertext length)     |
-|      - AEAD Ciphertext || 16-byte Authentication Tag      |
-+-----------------------------------------------------------+
-| 5. Authenticated Final Chunk / Stream Trailer             |
-+-----------------------------------------------------------+
++-------------------------------------------------------------------+
+| 1. Preamble: Magic "EPKG" (4B: 45 50 4B 47) | Version u16 BE (=3) |
++-------------------------------------------------------------------+
+| 2. Header Length (u32 BE, 32 ..= 65536)                           |
++-------------------------------------------------------------------+
+| 3. Serialized Protobuf Header (EpkgHeaderProto)                   |
+|    - file_id (16B random), base_iv (12B random), chunk_size       |
+|    - cipher_suite, compression, compression_level                 |
+|    - kdf_parameters, recipients[], quorum_slots[], custom_metadata|
+|    - header_mac (32B HMAC-SHA256 over canonical header w/o MAC)   |
++-------------------------------------------------------------------+
+| 4. Encrypted Chunk Stream (chunk_index = 0, 1, ..., N)            |
+|    Each chunk frame:                                              |
+|      - Frame Length (u32 BE)                                      |
+|      - AEAD(key=DEK, nonce=derived_nonce, aad=ChunkAad,           |
+|             plaintext=[optional compression prefix || data])      |
+|        || 16-byte AEAD authentication tag                         |
+|    The final chunk sets Flags = 0x01 (CHUNK_FLAG_FINAL) in AAD.   |
++-------------------------------------------------------------------+
 ```
 
 The canonical Protocol Buffers header definition lives in [`proto/epkg_header.proto`](../proto/epkg_header.proto).
@@ -49,27 +52,32 @@ The canonical Protocol Buffers header definition lives in [`proto/epkg_header.pr
 
 ## 3. Envelope Encryption & Header-Only Rotation
 
-1. On container creation, a fresh 256-bit random **Data Encryption Key (DEK)** is generated from the OS CSPRNG (`OsRng`).
+1. On container creation, a fresh 256-bit random **Data Encryption Key (DEK)**, 128-bit `file_id`, and 96-bit `base_iv` are generated from the OS CSPRNG (`OsRng`).
 2. The DEK is independently wrapped for each configured recipient slot:
-   - **Passphrase Slot:** KEK derived via `Argon2id(passphrase, salt, m, t, p)` wraps the DEK using AEAD.
-   - **Keyfile Slot:** 256-bit high-entropy keyfile wraps the DEK directly.
-   - **X25519 Slot:** Ephemeral X25519 keypair + recipient static public key -> HKDF-SHA256 -> KEK wraps DEK.
-   - **Hybrid PQC Slot:** Ephemeral X25519 + `ML-KEM-768` encapsulation -> `HKDF(SS_x25519 || SS_mlkem)` -> KEK wraps DEK.
-   - **Quorum Slot:** DEK wrapped by a 32-byte recovery secret split into `M-of-N` Shamir shares.
-3. **Key Rotation (`epkg rotate`):** Unwraps the existing DEK with an authorized credential, re-wraps the *same* DEK under the new recipient set, recomputes the Header-MAC, and copies the ciphertext stream untouched. Because chunk nonces and AAD depend only on `FileID` and chunk indices, multi-gigabyte containers rotate without re-encrypting payload chunks.
+   - **Passphrase Slot (`SlotType::Passphrase`):** KEK derived via `Argon2id(passphrase, salt, m, t, p)` wraps the DEK using AES-256-GCM (`AAD = "epkg-slot-passphrase-v3"`).
+   - **Keyfile Slot:** High-entropy keyfile material wraps the DEK via a local KMS provider.
+   - **X25519 Slot (`SlotType::X25519`):** Ephemeral X25519 keypair + recipient static public key -> HKDF-SHA256 (`salt = eph_pk || recipient_pk`, `info = "epkg-x25519-slot-kek-v1"`) -> AES-256-GCM wraps DEK (`AAD = "epkg-slot-x25519-v3"`).
+   - **Hybrid PQC Slot (`SlotType::HybridPqc`):** Ephemeral X25519 + `ML-KEM-768` encapsulation -> `HKDF-SHA256(salt = eph_x25519_pk || ml_kem_ct, IKM = SS_x25519 || SS_mlkem, info = "epkg-hybrid-pqc-kem-v1")` -> AES-256-GCM wraps DEK (`AAD = "epkg-hybrid-dek-wrap-v3"`).
+   - **Quorum Slot (`QuorumRecoverySlot`):** DEK wrapped by a 32-byte Master Recovery Key split into `M-of-N` Shamir shares over `GF(256)` with a SHA-256 commitment hash.
+3. **Header-Only Key Rotation (`epkg rotate`):** Unwraps the existing DEK with an authorized credential, re-wraps the *same* DEK under the new credential, recomputes the Header-MAC, and copies the ciphertext chunk stream untouched without re-encrypting payload chunks. Because per-chunk nonces and AAD depend only on `file_id`, `base_iv`, `version`, and `chunk_index`, payload ciphertext requires zero re-encryption.
 
 ---
 
 ## 4. Per-Chunk Nonce & AAD Construction
 
-To prevent nonce reuse, chunk reordering, chunk duplication, and silent stream truncation:
+To prevent nonce reuse, cross-file chunk splicing, chunk reordering, chunk duplication, and silent stream truncation:
 
-- **Unique Per-Chunk Nonce (96 bits):** Deterministically derived from the container's random `FileID` and monotonically increasing `chunk_index` (64-bit), guaranteeing nonce uniqueness across up to `2^64` chunks per container.
-- **Associated Data (AAD):**
+- **Unique Per-Chunk Nonce (96 bits):**
   ```text
-  AAD = FileID (16B) || ChunkIndex (u64 LE) || IsFinalChunk (u8) || PlaintextOrCipherLength (u32 LE)
+  derived_nonce = Base_IV (12B) XOR (ChunkIndex_BE (8B) || 0x00000000 (4B))
   ```
-- Any modification to chunk ordering, missing final chunk (`IsFinalChunk == 1`), or flipped bit causes AEAD tag verification to fail immediately before plaintext is released.
+  Equivalently `Base_IV XOR (chunk_index << 32)`, guaranteeing unique nonces across up to `2^64` chunks per container.
+- **Associated Data (AAD — 27 bytes):**
+  ```text
+  AAD = FileID (16B) || Version_BE (u16, 2B) || ChunkIndex_BE (u64, 8B) || Flags (u8, 1B)
+  ```
+  where `Flags = 0x00` for intermediate chunks (`CHUNK_FLAG_NONE`) and `Flags = 0x01` for the final chunk (`CHUNK_FLAG_FINAL`).
+- Any modification to chunk ordering, cross-container splicing, missing final chunk (`Flags == 0x01`), or bit flip causes AEAD tag verification to fail immediately before plaintext is released.
 
 ---
 
@@ -77,6 +85,6 @@ To prevent nonce reuse, chunk reordering, chunk duplication, and silent stream t
 
 When packed as a standalone self-extracting binary:
 - The standard `.epkg` container is appended directly after the compiled `epkg-sfx` stub binary.
-- A fixed-size trailer containing `payload_offset (u64 LE)`, `payload_len (u64 LE)`, masked original filename (40B), and trailer magic is written at EOF.
+- A fixed 64-byte trailer (`SFX_TRAILER_LEN = 64`) containing `payload_offset (u64 LE)`, `payload_len (u64 LE)`, masked original filename (40B), and trailer magic `"EPKGSFX\0"` (8B) is written at EOF.
 - On launch, `epkg-sfx` validates `payload_offset + payload_len <= executable_size` before allocating or reading the container, preventing out-of-bounds reads or OOM allocation from malformed trailers.
 

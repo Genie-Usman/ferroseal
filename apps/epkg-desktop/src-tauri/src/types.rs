@@ -70,6 +70,79 @@ pub struct DecryptRequest {
     pub passphrase: Option<String>,
     pub key_file_path: Option<String>,
     pub secret_key: Option<String>,
+    #[serde(default)]
+    pub shares: Vec<String>,
+}
+
+/// IPC Request for zero-disk-write cryptographic container verification.
+#[derive(Debug, Clone, Deserialize)]
+pub struct VerifyRequest {
+    pub input_path: String,
+    pub passphrase: Option<String>,
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    pub shares: Vec<String>,
+}
+
+/// IPC Response summarizing cryptographic container verification.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifySummary {
+    pub file_path: String,
+    pub valid: bool,
+    pub container_version: u16,
+    pub total_chunks: u64,
+    pub ciphertext_bytes: u64,
+    pub cipher_suite: String,
+    pub compression: String,
+    pub file_id: String,
+}
+
+/// IPC Request for header-only key rotation.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RotateRequest {
+    pub input_path: String,
+    pub output_path: Option<String>,
+    pub old_passphrase: String,
+    pub new_passphrase: String,
+}
+
+/// IPC Response summarizing successful key rotation.
+#[derive(Debug, Clone, Serialize)]
+pub struct RotateSummary {
+    pub input_path: String,
+    pub output_path: String,
+    pub chunk_bytes_copied: u64,
+    pub new_key_identifier: Option<String>,
+}
+
+/// IPC Request for Shamir M-of-N quorum secret splitting.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuorumSplitRequest {
+    pub threshold_m: u8,
+    pub total_shares_n: u8,
+    pub secret_hex: Option<String>,
+}
+
+/// IPC Response for Shamir M-of-N quorum secret splitting.
+#[derive(Debug, Clone, Serialize)]
+pub struct QuorumSplitResponse {
+    pub threshold_m: u8,
+    pub total_shares_n: u8,
+    pub secret_hex: String,
+    pub shares: Vec<String>,
+}
+
+/// IPC Request for Shamir M-of-N quorum secret reconstruction.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuorumReconstructRequest {
+    pub shares: Vec<String>,
+}
+
+/// IPC Response for Shamir M-of-N quorum secret reconstruction.
+#[derive(Debug, Clone, Serialize)]
+pub struct QuorumReconstructResponse {
+    pub secret_hex: String,
+    pub shares_used: usize,
 }
 
 /// IPC Response summarizing successful encryption.

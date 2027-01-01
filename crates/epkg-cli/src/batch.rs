@@ -1,16 +1,19 @@
 //! Multithreaded batch directory encryption and decryption using `rayon` and `walkdir`.
 
-use anyhow::{Context, Result};
+use crate::commands::{
+    unwrap_dek_from_header, wrap_recipient_slot, ParsedIdentity, ParsedRecipient,
+};
+use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use epkg_core::crypto::CipherSuite;
 use epkg_core::format::ContainerHeader;
 use epkg_core::memory::SecretKey;
 use epkg_core::stream::{SyncDecryptor, SyncEncryptor};
-use epkg_local_kms::{KmsProvider, PassphraseProvider};
+use epkg_local_kms::MultiRecipientEnvelope;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use std::fs::{create_dir_all, File};
-use std::io::{BufReader, BufWriter, Cursor, Read};
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,7 +24,8 @@ use walkdir::WalkDir;
 pub fn encrypt_directory(
     input_dir: &Path,
     output_dir: &Path,
-    passphrase: &str,
+    passphrase: Option<&str>,
+    recipients: &[ParsedRecipient],
     cipher_suite: CipherSuite,
     chunk_size: u32,
     memory_kib: u32,
@@ -30,6 +34,12 @@ pub fn encrypt_directory(
     json_mode: bool,
     quiet_mode: bool,
 ) -> Result<()> {
+    if passphrase.is_none() && recipients.is_empty() {
+        bail!(
+            "At least one credential (--passphrase, --passphrase-env, --key-file, --recipient, or --recipient-file) is required for recursive directory encryption"
+        );
+    }
+
     let files: Vec<PathBuf> = WalkDir::new(input_dir)
         .into_iter()
         .filter_map(std::result::Result::ok)
@@ -73,23 +83,38 @@ pub fn encrypt_directory(
         }
 
         let dek = SecretKey::generate();
-        let kms_provider = PassphraseProvider::new_with_fresh_salt(
-            passphrase,
-            memory_kib,
-            iterations,
-            parallelism,
-        )?;
-        let wrapped_dek = kms_provider.wrap_key(&dek)?;
+        let mut recipient_slots = Vec::new();
+
+        let (legacy_wrapped, legacy_salt) = if let Some(pass) = passphrase {
+            let slot = MultiRecipientEnvelope::wrap_for_passphrase(
+                &dek,
+                pass,
+                memory_kib,
+                iterations,
+                parallelism,
+            )?;
+            let salt = slot.kdf_salt;
+            let wrapped = slot.wrapped_dek.clone();
+            recipient_slots.push(slot);
+            (wrapped, salt)
+        } else {
+            (Vec::new(), [0u8; 16])
+        };
+
+        for recipient in recipients {
+            recipient_slots.push(wrap_recipient_slot(&dek, recipient)?);
+        }
 
         let mut header = ContainerHeader::new(
             cipher_suite,
             chunk_size,
-            wrapped_dek,
-            kms_provider.salt,
+            legacy_wrapped,
+            legacy_salt,
             memory_kib,
             iterations,
             parallelism,
         );
+        header.set_recipients(recipient_slots);
 
         let in_file =
             File::open(src_path).with_context(|| format!("Failed to open file: {:?}", src_path))?;
@@ -133,13 +158,22 @@ pub fn encrypt_directory(
 }
 
 /// Decrypt all `.epkg` files within a directory in parallel.
+#[allow(clippy::too_many_arguments)]
 pub fn decrypt_directory(
     input_dir: &Path,
     output_dir: &Path,
-    passphrase: &str,
+    passphrase: Option<&str>,
+    identity: Option<&ParsedIdentity>,
+    shares: Option<&[epkg_local_kms::quorum::RecoveryShare]>,
     json_mode: bool,
     quiet_mode: bool,
 ) -> Result<()> {
+    if passphrase.is_none() && identity.is_none() && shares.is_none() {
+        bail!(
+            "At least one credential (--passphrase, --passphrase-env, --key-file, --identity, or --shares) is required for recursive directory decryption"
+        );
+    }
+
     let files: Vec<PathBuf> = WalkDir::new(input_dir)
         .into_iter()
         .filter_map(std::result::Result::ok)
@@ -191,20 +225,10 @@ pub fn decrypt_directory(
 
         let in_file = File::open(src_path)?;
         let mut reader = BufReader::new(in_file);
+        let unverified_header = ContainerHeader::read_from(&mut reader, None)
+            .with_context(|| format!("Failed to parse container header: {:?}", src_path))?;
 
-        let mut peek_buf = vec![0u8; 1024];
-        let n = reader.read(&mut peek_buf)?;
-        let unverified_header = ContainerHeader::read_from(&mut Cursor::new(&peek_buf[..n]), None)?;
-
-        let kms_provider = PassphraseProvider::new(
-            passphrase,
-            unverified_header.kdf_salt,
-            unverified_header.kdf_memory_kib,
-            unverified_header.kdf_iterations,
-            unverified_header.kdf_parallelism,
-        )?;
-
-        let dek = kms_provider.unwrap_key(&unverified_header.wrapped_dek)?;
+        let dek = unwrap_dek_from_header(&unverified_header, passphrase, identity, shares)?;
 
         let in_file = File::open(src_path)?;
         let mut reader = BufReader::new(in_file);
