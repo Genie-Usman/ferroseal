@@ -28,7 +28,7 @@ ferroseal-crypto-agility = { workspace = true, default-features = true }
 tauri = { version = "2.1", features = ["wry"] }
 tauri-plugin-dialog = "2.7"
 tauri-plugin-fs = "2.5"
-rfd = "0.18"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 tokio = { workspace = true }
 serde = { workspace = true }
