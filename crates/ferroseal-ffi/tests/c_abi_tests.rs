@@ -6,6 +6,7 @@ use tempfile::tempdir;
 
 #[test]
 fn test_c_abi_buffer_encrypt_decrypt_roundtrip() {
+    // SAFETY: All C-ABI pointers are valid stack/heap allocations owned by this test and freed before return.
     unsafe {
         let pass = CString::new("PassphraseCAbi2026!").unwrap();
         let mut provider: *mut EpkgKeyProvider = ptr::null_mut();
@@ -79,6 +80,7 @@ fn test_c_abi_file_encrypt_decrypt_and_rotate() {
     let rotated_c = CString::new(rotated_path.to_str().unwrap()).unwrap();
     let dec_c = CString::new(dec_path.to_str().unwrap()).unwrap();
 
+    // SAFETY: All CString pointers and output provider handles are valid for the duration of the FFI calls.
     unsafe {
         let pass1 = CString::new("InitialPass123!").unwrap();
         let pass2 = CString::new("RotatedPass456!").unwrap();
@@ -147,6 +149,7 @@ fn test_c_abi_file_encrypt_decrypt_and_rotate() {
 
 #[test]
 fn test_c_abi_null_pointer_and_error_reporting() {
+    // SAFETY: Null pointers are explicitly handled by `epkg_encrypt_file`; `err_buf` is a valid 256-byte buffer.
     unsafe {
         let code = epkg_encrypt_file(
             ptr::null(),
@@ -169,6 +172,7 @@ fn test_c_abi_null_pointer_and_error_reporting() {
 #[test]
 fn test_c_abi_zeroize_buffer() {
     let mut secret_data = vec![0xAA; 64];
+    // SAFETY: `secret_data` points to 64 valid writable bytes.
     unsafe {
         epkg_zeroize_buffer(secret_data.as_mut_ptr(), secret_data.len());
     }
@@ -185,6 +189,7 @@ fn test_c_abi_package_open_and_module_read() {
     builder.add_file("mypkg/math.py", b"def add(a, b): return a + b".to_vec());
     let pkg_raw = builder.finish().unwrap();
 
+    // SAFETY: All FFI inputs are valid pointers and every returned buffer/handle is freed via its C-ABI destructor.
     unsafe {
         let pass = CString::new("PkgSecretPass123!").unwrap();
         let mut provider: *mut EpkgKeyProvider = ptr::null_mut();

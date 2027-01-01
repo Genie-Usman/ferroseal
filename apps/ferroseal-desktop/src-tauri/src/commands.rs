@@ -499,7 +499,7 @@ exit 0
 #define MyAppExeName "{target_filename}"
 
 [Setup]
-AppId={{{{D37E8841-3A4B-4E31-B61A-54911855AA89}}
+AppId={{{{D37E8841-3A4B-4E31-B61A-54911855AA89}}}}
 AppName={{#MyAppName}}
 AppVersion={{#MyAppVersion}}
 AppPublisher={{#MyAppPublisher}}
@@ -592,6 +592,9 @@ external 'GetExitCodeProcess@kernel32.dll stdcall';
 function CloseHandle(hObject: THandle): Boolean;
 external 'CloseHandle@kernel32.dll stdcall';
 
+function SetEnvironmentVariable(lpName, lpValue: String): Boolean;
+external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
 var
   PasswordPage: TInputQueryWizardPage;
 
@@ -661,11 +664,14 @@ begin
     TargetExe := ExpandConstant('{{tmp}}\\{{#MyAppExeName}}');
     Passkey := PasswordPage.Values[0];
 
-    Params := 'decrypt "' + EpkgContainer + '" "' + TargetExe + '" --passphrase "' + Passkey + '" --quiet';
+    Params := 'decrypt "' + EpkgContainer + '" "' + TargetExe + '" --passphrase-env FERROSEAL_SFX_PASS --quiet';
 
+    // Pass passphrase via environment variable instead of CLI arguments
+    SetEnvironmentVariable('FERROSEAL_SFX_PASS', Passkey);
     // Execute silent background decryption (0x08000000 CREATE_NO_WINDOW)
     if ExecHidden(EpkgPath, Params, TargetDir, ExitCode) then
     begin
+      SetEnvironmentVariable('FERROSEAL_SFX_PASS', '');
       if (ExitCode = 0) and FileExists(TargetExe) then
       begin
         DeleteFile(EpkgContainer);
@@ -785,6 +791,7 @@ end;
     };
 
     if let Err(e) = enc_result {
+        drop(writer);
         let _ = std::fs::remove_file(&out_path);
         return Err(format!("Encryption streaming failed: {e}"));
     }
@@ -1089,6 +1096,7 @@ pub fn execute_decryption_core(
     let mut writer = BufWriter::new(out_file);
 
     if let Err(e) = SyncDecryptor::decrypt(&mut reader, &mut writer, &dek) {
+        drop(writer);
         let _ = std::fs::remove_file(&out_path);
         return Err(format!("Decryption authentication failed: {e}"));
     }
@@ -1784,14 +1792,21 @@ pub fn is_portable_mode() -> bool {
     std::env::var("EPKG_PORTABLE").is_ok()
 }
 
-/// Open external URL in user's default browser without any console window flash.
+/// Open an external HTTP(S) URL in the user's default browser without any console window flash.
 #[tauri::command]
 pub fn open_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Only valid http:// or https:// URLs may be opened".into());
+    }
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("explorer");
-        cmd.arg(&url);
+        cmd.arg(trimmed);
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         cmd.spawn()
             .map_err(|e| format!("Failed to open URL: {e}"))?;
@@ -1799,14 +1814,14 @@ pub fn open_url(url: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(&url)
+            .arg(trimmed)
             .spawn()
             .map_err(|e| format!("Failed to open URL: {e}"))?;
     }
     #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open")
-            .arg(&url)
+            .arg(trimmed)
             .spawn()
             .map_err(|e| format!("Failed to open URL: {e}"))?;
     }

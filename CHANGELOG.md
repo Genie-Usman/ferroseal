@@ -4,6 +4,20 @@ All notable changes to FerroSeal are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - Pre-Launch Security, Soundness & OSS Hardening
+
+### Security
+- **Eliminated AES-256-GCM static nonce reuse:** `KeyfileProvider`, `KeystoreProvider`, `PassphraseProvider`, and passphrase recipient slots now generate a fresh random 96-bit `OsRng` nonce per DEK wrap (`12B nonce || 32B ciphertext || 16B tag`), while preserving backward-compatible unwrapping of `v0.1`/`v0.2` 48-byte slots.
+- **Rust soundness & memory hygiene fixes:** Marked `PageLockedBuffer::new` `unsafe fn`; fixed `ZeroizingBuffer` field drop order and `resize()` reallocation so memory is always zeroized while locked and unlocked before deallocation; replaced `Vec::shrink_to_fit()` + `from_raw_parts` in `ferroseal-ffi` with sound `Box<[u8]>` ownership transfer; switched `SecretKey::generate()` directly to `OsRng`; wrapped decrypted chunk buffers, unwrapped DEKs, HKDF intermediates, FFI passphrases, and Vault secrets in `Zeroizing`; made Shamir MRK commitment check constant-time (`subtle::ConstantTimeEq`).
+- **Cryptographic DoS & parser hardening:** Enforced upper bounds on untrusted Argon2id header parameters (`memory_kib <= 1 GiB`, `iterations <= 64`, `parallelism <= 16`) and removed duplicate Argon2id derivation on failed passphrases; made `ContainerHeader::read_from` strictly fail-closed on out-of-range `chunk_size`, version mismatch, unknown enum discriminants, and invalid salt/hash lengths; verified Header-MAC over exact wire fields; rejected trailing unauthenticated bytes after `CHUNK_FLAG_FINAL`; added X25519 contributory DH checks and bound recipient static `x25519_pk` into `HybridKem` HKDF salt; replaced unchecked `PackageArchive` offset math with `checked_add` / `.get()`.
+- **Cleanup & command safety:** Closed file handles before deleting partial output files on decryption/encryption failure across CLI, batch, FFI, and Windows Desktop; passed Inno Setup passkeys via `FERROSEAL_SFX_PASS` environment variable instead of CLI `--passphrase` args; restricted Desktop `open_url` to `http://`/`https://`; created private identity and Shamir share files atomically with `0600` permissions on Unix.
+
+### Fixed
+- **Real NIST/RFC Known-Answer Tests:** Replaced self-roundtrip checks and inaccurate CMVP text in `ferroseal_core::fips` with official **NIST SP 800-38D (GCM Test Case 16)** and **RFC 4231 (HMAC-SHA256 Test Cases 1 & 2)** vectors.
+- **CLI & Rotation:** Removed hardcoded local Windows path in `pack.rs`; unified `--key-file` handling across `encrypt`, `decrypt`, `verify`, and `rotate`; preserved X25519 and Hybrid ML-KEM-768 slots during `ContainerRotator::rotate`.
+- **SFX, WASM, FFI, Vault, FUSE & Audit:** Removed 1 KiB header truncation limit and fixed Windows elevation arg quoting in `ferroseal-sfx`; stopped trimming passphrases in `ferroseal-wasm`; added missing `epkg_package_*` declarations to `epkg.h` and `runtime.KeepAlive`/`LDFLAGS` to Go bindings; implemented real Vault AppRole `/v1/auth/approle/login`; bounded frame lengths and rejected unsupported Zstd in `ferroseal-fuse`; length-prefixed `AuditEvent::compute_hash`.
+- **CI, Docs & Packaging:** Fixed all 17 `--all-targets` clippy warnings and 2 rustdoc warnings; added runnable `ferroseal-core` doc-test; enforced `-D warnings` for clippy & rustdoc and Desktop tests in CI; scoped `contents: write` strictly to `release.yml`'s `publish` job; added `depends_on arch: :arm64` to Homebrew desktop cask; removed unused `tokio` dependency from `ferroseal-cli` and orphaned source files; reconciled `SECURITY.md`, `docs/SPEC.md`, `README.md`, and `LICENSE-APACHE`.
+
 ## [0.2.0] - WebAssembly Playground, Desktop Installers & crates.io
 
 ### Added

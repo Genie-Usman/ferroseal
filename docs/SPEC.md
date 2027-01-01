@@ -12,7 +12,7 @@ This document specifies the binary wire format (`EPKG_VERSION = 3`) and cryptogr
 | Password KDF | `Argon2id` | Default: `m = 65536 KiB`, `t = 3`, `p = 4`, 16-byte random salt (`OsRng`) |
 | Classical Key Agreement | `X25519` | Ephemeral-static ECDH + HKDF-SHA256 (`epkg-x25519-slot-kek-v1`) |
 | Post-Quantum KEM | `ML-KEM-768` (NIST FIPS 203) | 1,184-byte encapsulation key, 1,088-byte ciphertext, 32-byte shared secret |
-| Hybrid Combiner | `HKDF-SHA256` | `IKM = SS_X25519 \|\| SS_ML_KEM`, `salt = HybridCiphertext`, `info = "epkg-hybrid-pqc-kem-v1"` |
+| Hybrid Combiner | `HKDF-SHA256` | `IKM = SS_X25519 \|\| SS_ML_KEM`, `salt = HybridCiphertext \|\| Recipient_X25519_PK`, `info = "epkg-hybrid-pqc-kem-v1"` |
 | Header Integrity | `HMAC-SHA256` | Key derived via `HMAC-SHA256(DEK, "epkg-v3-header-mac-key")`; constant-time check |
 | Compression | `Zstd` (optional) | Per-chunk compression prior to encryption (`0x00` raw / `0x01 || u32 BE orig_len` zstd) |
 | Quorum Recovery | Shamir's Secret Sharing | `GF(256)` threshold `M-of-N` (`M >= 2`, `N >= M`) |
@@ -54,10 +54,10 @@ The canonical Protocol Buffers header definition lives in [`proto/epkg_header.pr
 
 1. On container creation, a fresh 256-bit random **Data Encryption Key (DEK)**, 128-bit `file_id`, and 96-bit `base_iv` are generated from the OS CSPRNG (`OsRng`).
 2. The DEK is independently wrapped for each configured recipient slot:
-   - **Passphrase Slot (`SlotType::Passphrase`):** KEK derived via `Argon2id(passphrase, salt, m, t, p)` wraps the DEK using AES-256-GCM (`AAD = "epkg-slot-passphrase-v3"`).
-   - **Keyfile Slot:** High-entropy keyfile material wraps the DEK via a local KMS provider.
-   - **X25519 Slot (`SlotType::X25519`):** Ephemeral X25519 keypair + recipient static public key -> HKDF-SHA256 (`salt = eph_pk || recipient_pk`, `info = "epkg-x25519-slot-kek-v1"`) -> AES-256-GCM wraps DEK (`AAD = "epkg-slot-x25519-v3"`).
-   - **Hybrid PQC Slot (`SlotType::HybridPqc`):** Ephemeral X25519 + `ML-KEM-768` encapsulation -> `HKDF-SHA256(salt = eph_x25519_pk || ml_kem_ct, IKM = SS_x25519 || SS_mlkem, info = "epkg-hybrid-pqc-kem-v1")` -> AES-256-GCM wraps DEK (`AAD = "epkg-hybrid-dek-wrap-v3"`).
+   - **Passphrase Slot (`SlotType::Passphrase`):** KEK derived via `Argon2id(passphrase, salt, m, t, p)` wraps the DEK using AES-256-GCM with a fresh random 96-bit `OsRng` nonce prepended to ciphertext (`12B nonce || 32B ct || 16B tag`, `AAD = "epkg-slot-passphrase-v3"`). Untrusted header KDF parameters are bounded (`m <= 1 GiB`, `t <= 64`, `p <= 16`) before derivation.
+   - **Keyfile / Keystore Slot:** High-entropy 256-bit KEK wraps the DEK with a fresh random 96-bit `OsRng` nonce per wrap (`12B nonce || 32B ct || 16B tag`).
+   - **X25519 Slot (`SlotType::X25519`):** Ephemeral X25519 keypair + recipient static public key (contributory DH check enforced) -> HKDF-SHA256 (`salt = eph_pk || recipient_pk`, `info = "epkg-x25519-slot-kek-v1"`) -> AES-256-GCM wraps DEK (`AAD = "epkg-slot-x25519-v3"`).
+   - **Hybrid PQC Slot (`SlotType::HybridPqc`):** Ephemeral X25519 (contributory DH check enforced) + `ML-KEM-768` encapsulation -> `HKDF-SHA256(salt = eph_x25519_pk || ml_kem_ct || recipient_x25519_pk, IKM = SS_x25519 || SS_mlkem, info = "epkg-hybrid-pqc-kem-v1")` -> AES-256-GCM wraps DEK (`AAD = "epkg-hybrid-dek-wrap-v3"`).
    - **Quorum Slot (`QuorumRecoverySlot`):** DEK wrapped by a 32-byte Master Recovery Key split into `M-of-N` Shamir shares over `GF(256)` with a SHA-256 commitment hash.
 3. **Header-Only Key Rotation (`ferroseal rotate`):** Unwraps the existing DEK with an authorized credential, re-wraps the *same* DEK under the new credential, recomputes the Header-MAC, and copies the ciphertext chunk stream untouched without re-encrypting payload chunks. Because per-chunk nonces and AAD depend only on `file_id`, `base_iv`, `version`, and `chunk_index`, payload ciphertext requires zero re-encryption.
 

@@ -7,9 +7,37 @@
 //! # Architecture
 //! - [`memory`]: Memory hygiene, zeroizing buffers, and OS physical page locking.
 //! - [`crypto`]: AEAD primitives (`AES-256-GCM`, `ChaCha20-Poly1305`), chunk nonce derivation, and AAD binding.
-//! - [`format`]: Binary `.epkg` container specification, Protocol Buffers schema, and Header-MAC integrity.
+//! - [`mod@format`]: Binary `.epkg` container specification, Protocol Buffers schema, and Header-MAC integrity.
 //! - [`stream`]: Synchronous and asynchronous streaming pipelines.
 //! - [`hw`]: Compile-time and runtime hardware acceleration feature detection.
+//!
+//! # Quick Example
+//! ```
+//! use ferroseal_core::{
+//!     CipherSuite, ContainerHeader, SecretKey, SyncDecryptor, SyncEncryptor, DEFAULT_CHUNK_SIZE,
+//! };
+//! use std::io::Cursor;
+//!
+//! let dek = SecretKey::generate();
+//! let mut header = ContainerHeader::new(
+//!     CipherSuite::Aes256Gcm,
+//!     DEFAULT_CHUNK_SIZE,
+//!     Vec::new(),
+//!     [0u8; 16],
+//!     64 * 1024,
+//!     3,
+//!     4,
+//! );
+//!
+//! let plaintext = b"Authenticated streaming payload";
+//! let mut container = Vec::new();
+//! SyncEncryptor::encrypt(&mut Cursor::new(plaintext), &mut container, &dek, &mut header).unwrap();
+//!
+//! let mut recovered = Vec::new();
+//! let (_, n) = SyncDecryptor::decrypt(&mut Cursor::new(&container), &mut recovered, &dek).unwrap();
+//! assert_eq!(n, plaintext.len() as u64);
+//! assert_eq!(recovered, plaintext);
+//! ```
 
 #![warn(missing_docs)]
 #![warn(clippy::pedantic)]

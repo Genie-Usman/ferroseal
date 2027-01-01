@@ -208,6 +208,11 @@ impl HybridKem {
         let eph_pk = X25519PublicKey::from(&eph_sk);
         let recipient_x25519_pk = X25519PublicKey::from(recipient_pk.x25519_pk);
         let ss_classical = eph_sk.diffie_hellman(&recipient_x25519_pk);
+        if !ss_classical.was_contributory() {
+            return Err(CoreError::CryptoError(
+                "Rejecting non-contributory (low-order) X25519 recipient public key".into(),
+            ));
+        }
 
         // 2. Post-quantum ML-KEM-768 Encapsulation
         let ek = EncapsulationKey::<MlKem768Params>::from_bytes(
@@ -225,12 +230,11 @@ impl HybridKem {
             ml_kem_ciphertext: ct_pqc.as_slice().to_vec(),
         };
 
-        // 3. HKDF-SHA256 Shared Secret Combination
-        let shared_kek = Self::combine_secrets(
-            ss_classical.as_bytes(),
-            ss_pqc.as_slice(),
-            &hybrid_ct.to_bytes(),
-        )?;
+        // 3. HKDF-SHA256 Shared Secret Combination (binds ciphertext + recipient static X25519 PK)
+        let mut salt = Vec::with_capacity(HYBRID_CT_LEN + 32);
+        salt.extend_from_slice(&hybrid_ct.to_bytes());
+        salt.extend_from_slice(&recipient_pk.x25519_pk);
+        let shared_kek = Self::combine_secrets(ss_classical.as_bytes(), ss_pqc.as_slice(), &salt)?;
 
         Ok((hybrid_ct, shared_kek))
     }
@@ -246,8 +250,12 @@ impl HybridKem {
     ) -> Result<SecretKey> {
         // 1. Classical X25519 Diffie-Hellman
         let sk_classical = X25519StaticSecret::from(recipient_sk.x25519_sk);
+        let pk_classical = X25519PublicKey::from(&sk_classical);
         let eph_pk = X25519PublicKey::from(ciphertext.x25519_ephemeral_pk);
         let ss_classical = sk_classical.diffie_hellman(&eph_pk);
+        if !ss_classical.was_contributory() {
+            return Err(CoreError::AuthFailure);
+        }
 
         // 2. Post-quantum ML-KEM-768 Decapsulation
         let dk = DecapsulationKey::<MlKem768Params>::from_bytes(
@@ -266,12 +274,11 @@ impl HybridKem {
             .decapsulate(ct_arr)
             .map_err(|()| CoreError::AuthFailure)?;
 
-        // 3. HKDF-SHA256 Combination
-        Self::combine_secrets(
-            ss_classical.as_bytes(),
-            ss_pqc.as_slice(),
-            &ciphertext.to_bytes(),
-        )
+        // 3. HKDF-SHA256 Combination (binds ciphertext + recipient static X25519 PK)
+        let mut salt = Vec::with_capacity(HYBRID_CT_LEN + 32);
+        salt.extend_from_slice(&ciphertext.to_bytes());
+        salt.extend_from_slice(pk_classical.as_bytes());
+        Self::combine_secrets(ss_classical.as_bytes(), ss_pqc.as_slice(), &salt)
     }
 
     /// Combine classical and post-quantum shared secrets via HKDF-SHA256.

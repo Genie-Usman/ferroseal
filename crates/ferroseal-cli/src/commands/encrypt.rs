@@ -109,8 +109,23 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
 
             for (idx, share) in shares.iter().enumerate() {
                 let file_path = out_dir.join(format!("share_{}_of_{}.epkgshare", idx + 1, n));
-                let mut f = File::create(&file_path)
-                    .with_context(|| format!("Failed to write share file: {:?}", file_path))?;
+                let mut f = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open(&file_path)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        File::create(&file_path)
+                    }
+                }
+                .with_context(|| format!("Failed to write share file: {:?}", file_path))?;
                 writeln!(f, "# .epkg Break-Glass Emergency Recovery Share")?;
                 writeln!(f, "# Quorum: {}-of-{} required to recover secret", m, n)?;
                 writeln!(f, "# Slot ID: {}", hex::encode(slot.slot_id.as_slice()))?;

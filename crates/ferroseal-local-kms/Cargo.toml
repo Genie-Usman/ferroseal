@@ -21,6 +21,7 @@ ferroseal-core = { workspace = true }
 argon2 = { workspace = true }
 keyring = { workspace = true, optional = true }
 zeroize = { workspace = true }
+subtle = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }

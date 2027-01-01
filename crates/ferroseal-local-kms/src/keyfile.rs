@@ -4,13 +4,19 @@ use super::provider::KmsProvider;
 use ferroseal_core::crypto::{create_cipher, CipherSuite};
 use ferroseal_core::error::{CoreError, Result};
 use ferroseal_core::memory::SecretKey;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 const KEYFILE_WRAP_AAD: &[u8] = b"epkg-keyfile-wrap-v3";
-const KEYFILE_WRAP_NONCE: [u8; 12] = [0xFA; 12];
+/// Legacy v0.1/v0.2 static nonce retained exclusively for backward-compatible unwrapping of 48-byte slots.
+const LEGACY_KEYFILE_WRAP_NONCE: [u8; 12] = [0xFA; 12];
+const WRAP_NONCE_LEN: usize = 12;
+const WRAPPED_DEK_WITH_NONCE_LEN: usize = WRAP_NONCE_LEN + 32 + 16;
 
 /// Provider that loads a 256-bit KEK from a dedicated local keyfile.
 pub struct KeyfileProvider {
@@ -125,23 +131,41 @@ impl KmsProvider for KeyfileProvider {
 
     fn wrap_key(&self, dek: &SecretKey) -> Result<Vec<u8>> {
         let cipher = create_cipher(CipherSuite::Aes256Gcm, &self.kek);
-        let mut buffer = dek.as_bytes().to_vec();
-        cipher.encrypt(&KEYFILE_WRAP_NONCE, KEYFILE_WRAP_AAD, &mut buffer)?;
-        Ok(buffer)
+        let mut nonce = [0u8; WRAP_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+
+        let mut buffer = Zeroizing::new(dek.as_bytes().to_vec());
+        cipher.encrypt(&nonce, KEYFILE_WRAP_AAD, &mut buffer)?;
+
+        let mut out = Vec::with_capacity(WRAP_NONCE_LEN + buffer.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&buffer);
+        Ok(out)
     }
 
     fn unwrap_key(&self, wrapped: &[u8]) -> Result<SecretKey> {
         let cipher = create_cipher(CipherSuite::Aes256Gcm, &self.kek);
-        let mut buffer = wrapped.to_vec();
-        cipher.decrypt(&KEYFILE_WRAP_NONCE, KEYFILE_WRAP_AAD, &mut buffer)?;
+
+        let (nonce, ct) = if wrapped.len() == WRAPPED_DEK_WITH_NONCE_LEN {
+            let mut n = [0u8; WRAP_NONCE_LEN];
+            n.copy_from_slice(&wrapped[..WRAP_NONCE_LEN]);
+            (n, &wrapped[WRAP_NONCE_LEN..])
+        } else if wrapped.len() == 32 + 16 {
+            (LEGACY_KEYFILE_WRAP_NONCE, wrapped)
+        } else {
+            return Err(CoreError::AuthFailure);
+        };
+
+        let mut buffer = Zeroizing::new(ct.to_vec());
+        cipher.decrypt(&nonce, KEYFILE_WRAP_AAD, &mut buffer)?;
 
         if buffer.len() != 32 {
             return Err(CoreError::AuthFailure);
         }
 
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&buffer);
-        Ok(SecretKey::new(key))
+        Ok(SecretKey::new(*key))
     }
 
     fn fingerprint(&self) -> Result<String> {
@@ -169,8 +193,15 @@ mod tests {
         assert_eq!(provider.kek, loaded.kek);
 
         let dek = SecretKey::generate();
-        let wrapped = provider.wrap_key(&dek).unwrap();
-        let unwrapped = loaded.unwrap_key(&wrapped).unwrap();
+        let wrapped1 = provider.wrap_key(&dek).unwrap();
+        let wrapped2 = provider.wrap_key(&dek).unwrap();
+        // Verify fresh random 96-bit nonce per wrap (prevents AES-GCM nonce reuse)
+        assert_eq!(wrapped1.len(), 60);
+        assert_ne!(&wrapped1[..12], &wrapped2[..12]);
+        assert_ne!(wrapped1, wrapped2);
+
+        let unwrapped = loaded.unwrap_key(&wrapped1).unwrap();
         assert_eq!(dek, unwrapped);
+        assert_eq!(dek, loaded.unwrap_key(&wrapped2).unwrap());
     }
 }

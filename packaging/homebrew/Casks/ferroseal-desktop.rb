@@ -7,5 +7,7 @@ cask "ferroseal-desktop" do
   desc "Offline post-quantum file and archive encryption desktop suite (.epkg)"
   homepage "https://genie-usman.github.io/ferroseal/"
 
+  depends_on arch: :arm64
+
   app "FerroSeal.app"
 end

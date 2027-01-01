@@ -3,12 +3,14 @@ package epkg
 
 /*
 #cgo CFLAGS: -I../../include
+#cgo LDFLAGS: -lferroseal_ffi
 #include "epkg.h"
 #include <stdlib.h>
 */
 import "C"
 import (
 	"errors"
+	"math"
 	"runtime"
 	"unsafe"
 )
@@ -74,11 +76,15 @@ func EncryptBuffer(data []byte, provider *KeyProvider, cipher CipherSuite, chunk
 		&outPtr,
 		&outLen,
 	)
+	runtime.KeepAlive(provider)
 
 	if code != C.EPKG_OK {
 		return nil, getLastError()
 	}
 	defer C.epkg_free_buffer(outPtr, outLen)
+	if uint64(outLen) > math.MaxInt32 {
+		return nil, errors.New("encrypted buffer exceeds GoBytes C.int limit")
+	}
 
 	return C.GoBytes(unsafe.Pointer(outPtr), C.int(outLen)), nil
 }
@@ -99,11 +105,15 @@ func DecryptBuffer(containerData []byte, provider *KeyProvider) ([]byte, error) 
 		&outPtr,
 		&outLen,
 	)
+	runtime.KeepAlive(provider)
 
 	if code != C.EPKG_OK {
 		return nil, getLastError()
 	}
 	defer C.epkg_free_buffer(outPtr, outLen)
+	if uint64(outLen) > math.MaxInt32 {
+		return nil, errors.New("decrypted buffer exceeds GoBytes C.int limit")
+	}
 
 	return C.GoBytes(unsafe.Pointer(outPtr), C.int(outLen)), nil
 }

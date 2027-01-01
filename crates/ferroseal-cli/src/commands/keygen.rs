@@ -41,14 +41,23 @@ pub fn execute(args: KeygenArgs, json_mode: bool) -> Result<()> {
     }
 
     if let Some(ref out_path) = args.output {
-        let mut file = File::create(out_path)
-            .with_context(|| format!("Failed to create identity file: {:?}", out_path))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600));
+        let mut file = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(out_path)
+            }
+            #[cfg(not(unix))]
+            {
+                File::create(out_path)
+            }
         }
+        .with_context(|| format!("Failed to create identity file: {:?}", out_path))?;
 
         writeln!(file, "# FerroSeal (.epkg) Private Identity Key ({label})")?;
         writeln!(file, "# Public Key: {pk_str}")?;

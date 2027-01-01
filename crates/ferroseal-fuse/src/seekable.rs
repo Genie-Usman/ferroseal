@@ -1,5 +1,6 @@
 //! Seekable random-access chunk decryption engine for virtual filesystems.
 
+use ferroseal_core::compress::CompressionAlgorithm;
 use ferroseal_core::crypto::{
     create_cipher, derive_chunk_nonce, derive_header_mac_key, AeadCipher, ChunkAad,
 };
@@ -7,6 +8,7 @@ use ferroseal_core::error::{CoreError, Result};
 use ferroseal_core::format::ContainerHeader;
 use ferroseal_core::memory::SecretKey;
 use std::io::{Read, Seek, SeekFrom};
+use zeroize::Zeroizing;
 
 /// A random-access seekable decrypted reader over an `.epkg` container.
 pub struct SeekableChunkReader<R: Read + Seek> {
@@ -32,7 +34,13 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
         // 1. Derive Header-MAC key & read header with automatic verification
         let mac_key = derive_header_mac_key(dek);
         let header = ContainerHeader::read_from(&mut reader, Some(&mac_key))?;
+        if header.compression != CompressionAlgorithm::None {
+            return Err(CoreError::CryptoError(
+                "Seekable random-access FUSE reader requires uncompressed containers (--compress none)".into(),
+            ));
+        }
         let header_len = reader.stream_position()?;
+        let max_frame_len = u64::from(header.chunk_size) + 64;
 
         // 2. Initialize cipher
         let cipher = create_cipher(header.cipher_suite, dek);
@@ -50,13 +58,19 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
                     let chunk_ct_len = u64::from(u32::from_be_bytes(len_buf));
                     chunk_offsets.push(current_pos);
 
-                    if chunk_ct_len < 16 {
+                    if chunk_ct_len < 16 || chunk_ct_len > max_frame_len {
                         return Err(CoreError::CryptoError(
-                            "Corrupted chunk ciphertext length".into(),
+                            "Corrupted or out-of-bounds chunk ciphertext length".into(),
                         ));
                     }
-                    plaintext_total_len += chunk_ct_len - 16;
-                    current_pos += 4 + chunk_ct_len;
+                    plaintext_total_len = plaintext_total_len
+                        .checked_add(chunk_ct_len - 16)
+                        .ok_or_else(|| {
+                            CoreError::CryptoError("Plaintext length overflow".into())
+                        })?;
+                    current_pos = current_pos
+                        .checked_add(4 + chunk_ct_len)
+                        .ok_or_else(|| CoreError::CryptoError("Chunk offset overflow".into()))?;
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(CoreError::Io(e)),
@@ -124,17 +138,27 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
             let mut len_buf = [0u8; 4];
             self.reader.read_exact(&mut len_buf)?;
             let ct_len = u32::from_be_bytes(len_buf) as usize;
+            let max_frame_len = (self.header.chunk_size as usize) + 64;
+            if ct_len < 16 || ct_len > max_frame_len {
+                return Err(CoreError::AuthFailure);
+            }
 
-            let mut ct_buf = vec![0u8; ct_len];
+            let mut ct_buf = Zeroizing::new(vec![0u8; ct_len]);
             self.reader.read_exact(&mut ct_buf)?;
 
             // Derive chunk nonce & AAD
             let nonce = derive_chunk_nonce(&self.header.base_iv, chunk_idx as u64);
             let is_final = chunk_idx == self.chunk_offsets.len() - 1;
-            let aad = ChunkAad::new(self.header.file_id, 3, chunk_idx as u64, is_final).to_bytes();
+            let aad = ChunkAad::new(
+                self.header.file_id,
+                self.header.version,
+                chunk_idx as u64,
+                is_final,
+            )
+            .to_bytes();
 
             self.cipher.decrypt(&nonce, &aad, &mut ct_buf)?;
-            let chunk_plaintext = ct_buf; // decrypted in place
+            let chunk_plaintext = ct_buf; // decrypted in place and zeroized on drop
 
             // Determine slice overlap within this chunk
             let chunk_start_offset = chunk_idx as u64 * chunk_size;

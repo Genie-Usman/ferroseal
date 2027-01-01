@@ -12,7 +12,7 @@ fn test_passphrase_provider_lifecycle() {
 
     let dek = SecretKey::generate();
     let wrapped = provider.wrap_key(&dek).unwrap();
-    assert_eq!(wrapped.len(), 32 + 16);
+    assert_eq!(wrapped.len(), 12 + 32 + 16);
 
     let unwrapped = provider.unwrap_key(&wrapped).unwrap();
     assert_eq!(dek, unwrapped);

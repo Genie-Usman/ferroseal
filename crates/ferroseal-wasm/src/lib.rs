@@ -1,4 +1,4 @@
-//! `ferroseal-wasm`: WebAssembly (`wasm32-unknown-unknown`) bindings for FerroSeal (`.epkg`).
+//! `ferroseal-wasm`: WebAssembly (`wasm32-unknown-unknown`) bindings for `FerroSeal` (`.epkg`).
 //!
 //! Enables 100% client-side, zero-backend authenticated streaming encryption, decryption,
 //! non-decrypting inspection, integrity verification, Hybrid Post-Quantum (`X25519 + ML-KEM-768`)
@@ -109,7 +109,7 @@ pub fn encrypt_bytes_core(
     let dek = SecretKey::generate();
     let mut recipient_slots = Vec::new();
 
-    let pass_clean = passphrase.map(str::trim).filter(|s| !s.is_empty());
+    let pass_clean = passphrase.filter(|s| !s.is_empty());
     let (legacy_wrapped, legacy_salt) = if let Some(pass) = pass_clean {
         let slot = MultiRecipientEnvelope::wrap_for_passphrase(
             &dek,
@@ -177,7 +177,7 @@ fn unwrap_dek_for_container(
     passphrase: Option<&str>,
     secret_key: Option<&str>,
 ) -> Result<SecretKey, String> {
-    let pass_clean = passphrase.map(str::trim).filter(|s| !s.is_empty());
+    let pass_clean = passphrase.filter(|s| !s.is_empty());
     let sec_clean = secret_key.map(str::trim).filter(|s| !s.is_empty());
 
     if let Some(sec) = sec_clean {
@@ -354,7 +354,7 @@ pub fn quorum_reconstruct_core(shares: &[String]) -> Result<String, String> {
     .map_err(|e| format!("JSON serialization failed: {e}"))
 }
 
-/// Return the FerroSeal WASM engine version.
+/// Return the `FerroSeal` WASM engine version.
 #[wasm_bindgen]
 #[must_use]
 pub fn version() -> String {
@@ -363,6 +363,7 @@ pub fn version() -> String {
 
 /// Encrypt raw bytes into an authenticated `.epkg` container.
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)] // `wasm_bindgen` ABI requires owned `Option<String>`
 pub fn encrypt_bytes(
     plaintext: &[u8],
     passphrase: Option<String>,
@@ -382,6 +383,7 @@ pub fn encrypt_bytes(
 
 /// Authenticate and decrypt an `.epkg` container back to plaintext bytes.
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)] // `wasm_bindgen` ABI requires owned `Option<String>`
 pub fn decrypt_bytes(
     container: &[u8],
     passphrase: Option<String>,
@@ -399,6 +401,7 @@ pub fn inspect_bytes(container: &[u8]) -> Result<String, JsValue> {
 
 /// Verify Header-MAC and all AEAD chunk tags without returning plaintext (returns JSON string).
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)] // `wasm_bindgen` ABI requires owned `Option<String>`
 pub fn verify_bytes(
     container: &[u8],
     passphrase: Option<String>,
@@ -435,6 +438,7 @@ pub fn generate_pq_keypair() -> Result<String, JsValue> {
 
 /// Split a 32-byte secret into `M-of-N` Shamir recovery shares (returns JSON string).
 #[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)] // `wasm_bindgen` ABI requires owned `Option<String>`
 pub fn quorum_split(
     threshold_m: u8,
     total_shares_n: u8,

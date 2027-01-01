@@ -151,8 +151,17 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             })?;
             let mut writer = BufWriter::new(out_file);
 
-            let (hdr, bytes) = SyncDecryptor::decrypt(&mut progress_reader, &mut writer, &dek)
-                .context("Decryption failed (tampered ciphertext or invalid tag)")?;
+            let dec_res = SyncDecryptor::decrypt(&mut progress_reader, &mut writer, &dek);
+            // Drop writer handle before potential cleanup so deletion succeeds on Windows.
+            drop(writer);
+            let (hdr, bytes) = match dec_res {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&resolved_out_path);
+                    return Err(e)
+                        .context("Decryption failed (tampered ciphertext or invalid tag)");
+                }
+            };
 
             pb.finish_and_clear();
             (
@@ -180,9 +189,15 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                 .with_context(|| format!("Failed to create output file: {:?}", out_path))?;
             let mut writer = BufWriter::new(out_file);
 
-            let (hdr, bytes) =
-                SyncDecryptor::decrypt(&mut Cursor::new(&all_data), &mut writer, &dek)
-                    .context("Decryption failed")?;
+            let dec_res = SyncDecryptor::decrypt(&mut Cursor::new(&all_data), &mut writer, &dek);
+            drop(writer);
+            let (hdr, bytes) = match dec_res {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = std::fs::remove_file(out_path);
+                    return Err(e).context("Decryption failed");
+                }
+            };
 
             (hdr, bytes, "<stdin>".into(), out_path.display().to_string())
         }

@@ -28,8 +28,31 @@ impl ContainerRotator {
         // 1. Read existing container header
         let mut old_header = ContainerHeader::read_from(reader, None)?;
 
-        // 2. Unwrap DEK using old provider
-        let dek = old_provider.unwrap_key(&old_header.wrapped_dek)?;
+        // 2. Unwrap DEK using old provider (check legacy wrapped_dek first, then matching recipient slots)
+        let dek = if old_header.wrapped_dek.is_empty() {
+            let mut found = None;
+            for slot in &old_header.recipients {
+                if let Ok(dek) = old_provider.unwrap_key(&slot.wrapped_dek) {
+                    found = Some(dek);
+                    break;
+                }
+            }
+            found.ok_or(ferroseal_core::error::CoreError::AuthFailure)?
+        } else {
+            match old_provider.unwrap_key(&old_header.wrapped_dek) {
+                Ok(dek) => dek,
+                Err(first_err) => {
+                    let mut found = None;
+                    for slot in &old_header.recipients {
+                        if let Ok(dek) = old_provider.unwrap_key(&slot.wrapped_dek) {
+                            found = Some(dek);
+                            break;
+                        }
+                    }
+                    found.ok_or(first_err)?
+                }
+            }
+        };
 
         // 3. Verify Header-MAC with unwrapped DEK
         let old_mac_key = ferroseal_core::crypto::derive_header_mac_key(&dek);
@@ -43,26 +66,40 @@ impl ContainerRotator {
         // 4. Re-wrap DEK under new provider
         let new_wrapped_dek = new_provider.wrap_key(&dek)?;
 
-        // 5. Update header metadata with new provider parameters and KDF settings
+        // 5. Update header metadata with new provider parameters and KDF settings.
+        // Preserve non-passphrase recipient slots (e.g., X25519 / Hybrid ML-KEM-768)
+        // instead of silently destroying them during passphrase/KMS rotation.
         old_header.wrapped_dek.clone_from(&new_wrapped_dek);
         old_header.key_identifier = new_provider.key_identifier();
         new_provider.update_header_kdf(&mut old_header);
 
-        let new_slot = ferroseal_core::format::RecipientSlot {
-            recipient_id: old_header.kdf_salt.to_vec(),
-            slot_type: ferroseal_core::format::SlotType::Passphrase,
-            ephemeral_pubkey: Vec::new(),
-            kdf_salt: old_header.kdf_salt,
-            wrapped_dek: new_wrapped_dek,
-            extra_params: {
-                let mut p = Vec::with_capacity(12);
-                p.extend_from_slice(&old_header.kdf_memory_kib.to_le_bytes());
-                p.extend_from_slice(&old_header.kdf_iterations.to_le_bytes());
-                p.extend_from_slice(&old_header.kdf_parallelism.to_le_bytes());
-                p
-            },
-        };
-        old_header.set_recipients(vec![new_slot]);
+        let mut preserved_recipients: Vec<ferroseal_core::format::RecipientSlot> = old_header
+            .recipients
+            .iter()
+            .filter(|s| s.slot_type != ferroseal_core::format::SlotType::Passphrase)
+            .cloned()
+            .collect();
+
+        if new_provider.provider_id() == "passphrase-argon2id" {
+            preserved_recipients.insert(
+                0,
+                ferroseal_core::format::RecipientSlot {
+                    recipient_id: old_header.kdf_salt.to_vec(),
+                    slot_type: ferroseal_core::format::SlotType::Passphrase,
+                    ephemeral_pubkey: Vec::new(),
+                    kdf_salt: old_header.kdf_salt,
+                    wrapped_dek: new_wrapped_dek,
+                    extra_params: {
+                        let mut p = Vec::with_capacity(12);
+                        p.extend_from_slice(&old_header.kdf_memory_kib.to_le_bytes());
+                        p.extend_from_slice(&old_header.kdf_iterations.to_le_bytes());
+                        p.extend_from_slice(&old_header.kdf_parallelism.to_le_bytes());
+                        p
+                    },
+                },
+            );
+        }
+        old_header.set_recipients(preserved_recipients);
 
         // 6. Compute new Header-MAC and write updated header
         let new_mac_key = ferroseal_core::crypto::derive_header_mac_key(&dek);

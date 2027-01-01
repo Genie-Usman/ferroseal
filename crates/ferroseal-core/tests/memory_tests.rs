@@ -40,8 +40,10 @@ fn test_zeroizing_buffer_operations() {
 #[test]
 fn test_page_locked_buffer_lifecycle() {
     let mut data = vec![0u8; 4096];
-    let locked = PageLockedBuffer::new(data.as_mut_ptr(), data.len());
+    // SAFETY: `data` stays alive and unmodified until `locked` is dropped at the end of this block.
+    let locked = unsafe { PageLockedBuffer::new(data.as_mut_ptr(), data.len()) };
     // Safe creation and destruction without panic
     let debug_str = format!("{locked:?}");
     assert!(debug_str.contains("PageLockedBuffer"));
+    drop(locked);
 }

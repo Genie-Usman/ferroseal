@@ -105,7 +105,10 @@ wireDropzone($("inspDropzone"), $("inspFile"), async (file) => {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const info = JSON.parse(inspect_bytes(bytes));
     const slots = (info.recipients || [])
-      .map((s) => `[${s.slot_index}] ${s.slot_type} (${s.recipient_id})`)
+      .map(
+        (s) =>
+          `[${escapeHtml(s.slot_index)}] ${escapeHtml(s.slot_type)} (${escapeHtml(s.recipient_id)})`
+      )
       .join("<br/>");
     showResult(
       $("inspHeaderOut"),

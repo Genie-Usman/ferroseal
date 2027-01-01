@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -37,7 +40,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (Core Crates)
-        run: cargo clippy --workspace --exclude ferroseal-desktop --all-targets
+        run: cargo clippy --workspace --exclude ferroseal-desktop --all-targets -- -D warnings
+
+      - name: Check Rustdoc (Zero Warnings)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --exclude ferroseal-desktop
 
       - name: Run Unit & Integration Tests
         run: cargo test --workspace --exclude ferroseal-desktop
@@ -66,8 +75,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check ferroseal-desktop compiles
-        run: cargo check -p ferroseal-desktop
+      - name: Test ferroseal-desktop (ACL, Commands, UI Assets)
+        run: cargo test -p ferroseal-desktop
 
   wasm-check:
     name: WebAssembly (wasm32-unknown-unknown)

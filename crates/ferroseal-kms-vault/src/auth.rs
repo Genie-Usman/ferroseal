@@ -34,12 +34,13 @@ impl VaultAuth {
         }
     }
 
-    /// Extract the current active client token string.
+    /// Extract the direct Vault token if using `VaultAuth::Token`, or `None` for `VaultAuth::AppRole`
+    /// (which requires exchanging `role_id` + `secret_id` against `/v1/auth/approle/login`).
     #[must_use]
-    pub fn client_token(&self) -> String {
+    pub fn direct_token(&self) -> Option<&str> {
         match self {
-            Self::Token(tok) => tok.expose_secret().to_string(),
-            Self::AppRole { secret_id, .. } => secret_id.expose_secret().to_string(),
+            Self::Token(tok) => Some(tok.expose_secret()),
+            Self::AppRole { .. } => None,
         }
     }
 }

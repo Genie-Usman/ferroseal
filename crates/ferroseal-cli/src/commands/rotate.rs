@@ -4,7 +4,7 @@ use crate::cli::RotateArgs;
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ferroseal_core::format::ContainerHeader;
-use ferroseal_local_kms::{ContainerRotator, KeyfileProvider, KmsProvider, PassphraseProvider};
+use ferroseal_local_kms::{ContainerRotator, KmsProvider, PassphraseProvider};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
@@ -104,12 +104,11 @@ fn resolve_provider(
     header: &ContainerHeader,
     prompt: &str,
 ) -> Result<Box<dyn KmsProvider>> {
-    if let Some(kf_path) = keyfile_opt {
-        let provider = KeyfileProvider::load(kf_path, false)?;
-        return Ok(Box::new(provider));
-    }
-
-    let pass = if let Some(p) = passphrase_opt {
+    let pass = if let Some(kf_path) = keyfile_opt {
+        let bytes = std::fs::read(kf_path)
+            .with_context(|| format!("Failed to read key file: {:?}", kf_path))?;
+        hex::encode(bytes)
+    } else if let Some(p) = passphrase_opt {
         p.to_string()
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         rpassword::prompt_password(prompt)?
@@ -131,12 +130,11 @@ fn resolve_new_provider(
     passphrase_opt: Option<&str>,
     keyfile_opt: Option<&Path>,
 ) -> Result<Box<dyn KmsProvider>> {
-    if let Some(kf_path) = keyfile_opt {
-        let provider = KeyfileProvider::load(kf_path, false)?;
-        return Ok(Box::new(provider));
-    }
-
-    let pass = if let Some(p) = passphrase_opt {
+    let pass = if let Some(kf_path) = keyfile_opt {
+        let bytes = std::fs::read(kf_path)
+            .with_context(|| format!("Failed to read key file: {:?}", kf_path))?;
+        hex::encode(bytes)
+    } else if let Some(p) = passphrase_opt {
         p.to_string()
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         let p1 = rpassword::prompt_password("Enter NEW container passphrase: ")?;

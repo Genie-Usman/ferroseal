@@ -303,7 +303,6 @@ fn find_iscc_compiler() -> Option<PathBuf> {
     let candidates = [
         "C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe",
         "C:\\Program Files\\Inno Setup 6\\ISCC.exe",
-        "C:\\Users\\Mani\\AppData\\Local\\Programs\\Inno Setup 6\\ISCC.exe",
     ];
     for c in candidates {
         let p = PathBuf::from(c);
@@ -544,6 +543,9 @@ external 'GetExitCodeProcess@kernel32.dll stdcall';
 function CloseHandle(hObject: THandle): Boolean;
 external 'CloseHandle@kernel32.dll stdcall';
 
+function SetEnvironmentVariable(lpName, lpValue: String): Boolean;
+external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
 function PeekMessage(var lpMsg: TMsg; hWnd: THandle; wMsgFilterMin, wMsgFilterMax, wRemoveMsg: Cardinal): Boolean;
 external 'PeekMessageW@user32.dll stdcall';
 
@@ -645,11 +647,14 @@ begin
     PumpMessages;
     WizardForm.Refresh;
 
-    Params := 'decrypt "' + EpkgContainer + '" "' + TargetExe + '" --passphrase "' + Passkey + '" --quiet';
+    Params := 'decrypt "' + EpkgContainer + '" "' + TargetExe + '" --passphrase-env FERROSEAL_SFX_PASS --quiet';
 
+    // Pass passphrase via process environment instead of CLI arguments (prevents command injection & argv exposure)
+    SetEnvironmentVariable('FERROSEAL_SFX_PASS', Passkey);
     // Execute silent non-blocking decryption
     if ExecHiddenNonBlocking(EpkgPath, Params, TargetDir, ExitCode) then
     begin
+      SetEnvironmentVariable('FERROSEAL_SFX_PASS', '');
       if (ExitCode = 0) and FileExists(TargetExe) then
       begin
         DeleteFile(EpkgContainer);

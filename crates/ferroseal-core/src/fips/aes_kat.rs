@@ -1,54 +1,85 @@
-//! NIST CAVP Known-Answer Test (KAT) for AES-256-GCM per FIPS 140-3 §9.3.
+//! Known-Answer Test (KAT) for AES-256-GCM using NIST SP 800-38D / GCM Test Case 16.
 
 use crate::crypto::{create_cipher, CipherSuite};
 use crate::error::{CoreError, Result};
 use crate::memory::SecretKey;
 
-/// Run NIST SP 800-38D / CAVP Known-Answer Test for AES-256-GCM.
+/// Run AES-256-GCM Known-Answer Test against NIST SP 800-38D GCM Test Case 16
+/// (256-bit key, 96-bit IV, 60-byte plaintext, 20-byte AAD).
 ///
 /// # Errors
-/// Returns `CoreError::CryptoError` if encryption, decryption, or tag verification fails.
+/// Returns `CoreError::CryptoError` if ciphertext, authentication tag, decryption,
+/// or tamper rejection diverges from the official NIST test vector.
 pub fn run_aes_256_gcm_kat() -> Result<()> {
-    // Standard NIST CAVP Test Vector
-    let key_bytes = [
+    // NIST SP 800-38D / McGrew-Viega GCM Test Case 16
+    const KEY: [u8; 32] = [
         0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83,
         0x08, 0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30,
         0x83, 0x08,
     ];
-    let key = SecretKey::new(key_bytes);
-
-    let nonce: [u8; 12] = [
+    const NONCE: [u8; 12] = [
         0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88,
     ];
-    let plaintext = b"FIPS 140-3 Power-Up Self-Test Known-Answer Test (KAT) Payload!";
-    let aad = b"fips-140-3-cavp-aad-v1";
+    const PLAINTEXT: [u8; 60] = [
+        0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5, 0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26,
+        0x9a, 0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda, 0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31,
+        0x8a, 0x72, 0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2f, 0xcf, 0x0e, 0x24, 0x49,
+        0xa6, 0xb5, 0x25, 0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57, 0xba, 0x63, 0x7b, 0x39,
+    ];
+    const AAD: [u8; 20] = [
+        0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe,
+        0xef, 0xab, 0xad, 0xda, 0xd2,
+    ];
+    const EXPECTED_CIPHERTEXT: [u8; 60] = [
+        0x52, 0x2d, 0xc1, 0xf0, 0x99, 0x56, 0x7d, 0x07, 0xf4, 0x7f, 0x37, 0xa3, 0x2a, 0x84, 0x42,
+        0x7d, 0x64, 0x3a, 0x8c, 0xdc, 0xbf, 0xe5, 0xc0, 0xc9, 0x75, 0x98, 0xa2, 0xbd, 0x25, 0x55,
+        0xd1, 0xaa, 0x8c, 0xb0, 0x8e, 0x48, 0x59, 0x0d, 0xbb, 0x3d, 0xa7, 0xb0, 0x8b, 0x10, 0x56,
+        0x82, 0x88, 0x38, 0xc5, 0xf6, 0x1e, 0x63, 0x93, 0xba, 0x7a, 0x0a, 0xbc, 0xc9, 0xf6, 0x62,
+    ];
+    const EXPECTED_TAG: [u8; 16] = [
+        0x76, 0xfc, 0x6e, 0xce, 0x0f, 0x4e, 0x17, 0x68, 0xcd, 0xdf, 0x88, 0x53, 0xbb, 0x2d, 0x55,
+        0x1b,
+    ];
 
+    let key = SecretKey::new(KEY);
     let cipher = create_cipher(CipherSuite::Aes256Gcm, &key);
 
-    // 1. Encryption KAT
-    let mut buffer = plaintext.to_vec();
-    cipher.encrypt(&nonce, aad, &mut buffer)?;
+    // 1. Encryption KAT against fixed NIST ciphertext + authentication tag
+    let mut buffer = PLAINTEXT.to_vec();
+    cipher.encrypt(&NONCE, &AAD, &mut buffer)?;
 
-    if buffer.len() != plaintext.len() + 16 {
+    if buffer.len() != EXPECTED_CIPHERTEXT.len() + EXPECTED_TAG.len() {
         return Err(CoreError::CryptoError(
-            "AES-256-GCM KAT tag length mismatch".into(),
+            "AES-256-GCM KAT output length mismatch".into(),
+        ));
+    }
+    if buffer[..EXPECTED_CIPHERTEXT.len()] != EXPECTED_CIPHERTEXT {
+        return Err(CoreError::CryptoError(
+            "AES-256-GCM KAT ciphertext mismatch against NIST Test Case 16".into(),
+        ));
+    }
+    if buffer[EXPECTED_CIPHERTEXT.len()..] != EXPECTED_TAG {
+        return Err(CoreError::CryptoError(
+            "AES-256-GCM KAT tag mismatch against NIST Test Case 16".into(),
         ));
     }
 
-    // 2. Decryption KAT
-    let mut dec_buffer = buffer.clone();
-    cipher.decrypt(&nonce, aad, &mut dec_buffer)?;
+    // 2. Decryption KAT from known NIST ciphertext + tag
+    let mut dec_buffer = Vec::with_capacity(EXPECTED_CIPHERTEXT.len() + EXPECTED_TAG.len());
+    dec_buffer.extend_from_slice(&EXPECTED_CIPHERTEXT);
+    dec_buffer.extend_from_slice(&EXPECTED_TAG);
+    cipher.decrypt(&NONCE, &AAD, &mut dec_buffer)?;
 
-    if dec_buffer != plaintext {
+    if dec_buffer.as_slice() != PLAINTEXT {
         return Err(CoreError::CryptoError(
-            "AES-256-GCM KAT plaintext mismatch".into(),
+            "AES-256-GCM KAT decrypted plaintext mismatch".into(),
         ));
     }
 
     // 3. Negative Tag Verification KAT (Tamper resistance check)
     let last = buffer.len() - 1;
     buffer[last] ^= 0x01;
-    if cipher.decrypt(&nonce, aad, &mut buffer).is_ok() {
+    if cipher.decrypt(&NONCE, &AAD, &mut buffer).is_ok() {
         return Err(CoreError::CryptoError(
             "AES-256-GCM KAT failed to detect tampered authentication tag (Fail-Closed violation)"
                 .into(),

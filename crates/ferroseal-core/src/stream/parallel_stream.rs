@@ -83,6 +83,12 @@ impl ParallelStreamEncryptor {
 
         let (job_tx, job_rx) = bounded::<ChunkJob>(queue_cap);
         let (res_tx, res_rx) = bounded::<Result<EncryptedChunk>>(queue_cap);
+        // Global in-flight permit semaphore: bounds total chunks across job queue,
+        // workers, result queue, and sequencer BTreeMap to `queue_cap` without deadlock.
+        let (permit_tx, permit_rx) = bounded::<()>(queue_cap);
+        for _ in 0..queue_cap {
+            let _ = permit_tx.send(());
+        }
 
         // 2. Scoped concurrency: Reader (Producer), Worker Pool, and Sequencer (Writer)
         let total_plaintext_bytes = std::thread::scope(|scope| -> Result<u64> {
@@ -90,7 +96,9 @@ impl ParallelStreamEncryptor {
             let producer_job_tx = job_tx;
             let producer_res_tx = res_tx.clone();
             scope.spawn(move || {
-                if let Err(e) = Self::producer_loop(reader, &producer_job_tx, chunk_size) {
+                if let Err(e) =
+                    Self::producer_loop(reader, &producer_job_tx, &permit_rx, chunk_size)
+                {
                     let _ = producer_res_tx.send(Err(e));
                 }
             });
@@ -126,7 +134,7 @@ impl ParallelStreamEncryptor {
             drop(res_tx);
 
             // C. Sequencer Loop (on current thread)
-            Self::sequencer_loop(writer, &res_rx)
+            Self::sequencer_loop(writer, &res_rx, &permit_tx)
         })?;
 
         writer.flush()?;
@@ -136,6 +144,7 @@ impl ParallelStreamEncryptor {
     fn producer_loop<R: Read>(
         reader: &mut R,
         job_tx: &Sender<ChunkJob>,
+        permit_rx: &Receiver<()>,
         chunk_size: usize,
     ) -> Result<()> {
         let mut current_buf = ZeroizingBuffer::zeros(chunk_size);
@@ -145,6 +154,11 @@ impl ParallelStreamEncryptor {
         let mut chunk_index: u64 = 0;
 
         loop {
+            // Acquire an in-flight permit before buffering/submitting the next chunk
+            if permit_rx.recv().is_err() {
+                break;
+            }
+
             let next_len = Self::read_full(reader, &mut next_buf).map_err(CoreError::Io)?;
             let is_final = next_len == 0;
 
@@ -254,6 +268,7 @@ impl ParallelStreamEncryptor {
     fn sequencer_loop<W: Write>(
         writer: &mut W,
         res_rx: &Receiver<Result<EncryptedChunk>>,
+        permit_tx: &Sender<()>,
     ) -> Result<u64> {
         let mut expected_chunk_index: u64 = 0;
         let mut buffer = BTreeMap::<u64, EncryptedChunk>::new();
@@ -268,6 +283,7 @@ impl ParallelStreamEncryptor {
                     .map_err(CoreError::Io)?;
                 writer.write_all(&chunk.ciphertext).map_err(CoreError::Io)?;
                 total_plaintext_bytes += chunk.plaintext_len as u64;
+                let _ = permit_tx.try_send(());
 
                 if chunk.is_final {
                     saw_final = true;
@@ -289,6 +305,7 @@ impl ParallelStreamEncryptor {
                             .map_err(CoreError::Io)?;
                         writer.write_all(&chunk.ciphertext).map_err(CoreError::Io)?;
                         total_plaintext_bytes += chunk.plaintext_len as u64;
+                        let _ = permit_tx.try_send(());
 
                         if chunk.is_final {
                             break;

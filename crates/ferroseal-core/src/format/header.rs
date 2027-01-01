@@ -390,6 +390,17 @@ impl ContainerHeader {
 
         let proto = EpkgHeaderProto::decode_from_slice(&body)?;
 
+        // Validate container version and chunk_size bounds (fail-closed before allocating/decrypting)
+        if proto.container_version != u32::from(version) {
+            return Err(CoreError::InvalidHeader(format!(
+                "Header container_version ({}) does not match binary prefix version ({version})",
+                proto.container_version
+            )));
+        }
+        if proto.chunk_size < MIN_CHUNK_SIZE || proto.chunk_size > MAX_CHUNK_SIZE {
+            return Err(CoreError::InvalidChunkSize(proto.chunk_size));
+        }
+
         // Validate required field lengths
         if proto.file_id.len() != 16 {
             return Err(CoreError::InvalidHeader(
@@ -432,20 +443,36 @@ impl ContainerHeader {
         kdf_salt.copy_from_slice(&kdf_params.salt);
 
         let compression = CompressionProto::try_from(proto.compression)
-            .map_or(CompressionAlgorithm::None, Into::into);
+            .map_err(|_| {
+                CoreError::InvalidHeader(format!(
+                    "Unknown compression algorithm code: {}",
+                    proto.compression
+                ))
+            })?
+            .into();
         let compression_level = proto.compression_level;
 
         let mut recipients = Vec::new();
         for r_proto in proto.recipients {
-            let slot_type_proto =
-                SlotTypeProto::try_from(r_proto.slot_type).unwrap_or(SlotTypeProto::Passphrase);
+            let slot_type_proto = SlotTypeProto::try_from(r_proto.slot_type).map_err(|_| {
+                CoreError::InvalidHeader(format!(
+                    "Unknown recipient slot type code: {}",
+                    r_proto.slot_type
+                ))
+            })?;
+            let slot_type = SlotType::from(slot_type_proto);
             let mut slot_kdf_salt = [0u8; 16];
             if r_proto.kdf_salt.len() == 16 {
                 slot_kdf_salt.copy_from_slice(&r_proto.kdf_salt);
+            } else if !(r_proto.kdf_salt.is_empty() && slot_type != SlotType::Passphrase) {
+                return Err(CoreError::InvalidHeader(format!(
+                    "Invalid recipient slot kdf_salt length: {}",
+                    r_proto.kdf_salt.len()
+                )));
             }
             recipients.push(RecipientSlot {
                 recipient_id: r_proto.recipient_id,
-                slot_type: SlotType::from(slot_type_proto),
+                slot_type,
                 ephemeral_pubkey: r_proto.ephemeral_pubkey,
                 kdf_salt: slot_kdf_salt,
                 wrapped_dek: r_proto.wrapped_dek,
@@ -453,34 +480,24 @@ impl ContainerHeader {
             });
         }
 
-        if recipients.is_empty() && !proto.encrypted_dek.is_empty() && proto.quorum_slots.is_empty()
-        {
-            recipients.push(RecipientSlot {
-                recipient_id: kdf_salt.to_vec(),
-                slot_type: SlotType::Passphrase,
-                ephemeral_pubkey: Vec::new(),
-                kdf_salt,
-                wrapped_dek: proto.encrypted_dek.clone(),
-                extra_params: {
-                    let mut p = Vec::with_capacity(12);
-                    p.extend_from_slice(&kdf_params.memory_kib.to_le_bytes());
-                    p.extend_from_slice(&kdf_params.iterations.to_le_bytes());
-                    p.extend_from_slice(&kdf_params.parallelism.to_le_bytes());
-                    p
-                },
-            });
-        }
-
         let mut quorum_slots = Vec::new();
         for q_proto in proto.quorum_slots {
+            if q_proto.ephemeral_salt.len() != 32 {
+                return Err(CoreError::InvalidHeader(format!(
+                    "Invalid quorum slot ephemeral_salt length: {}",
+                    q_proto.ephemeral_salt.len()
+                )));
+            }
+            if q_proto.commitment_hash.len() != 32 {
+                return Err(CoreError::InvalidHeader(format!(
+                    "Invalid quorum slot commitment_hash length: {}",
+                    q_proto.commitment_hash.len()
+                )));
+            }
             let mut ephemeral_salt = [0u8; 32];
-            if q_proto.ephemeral_salt.len() == 32 {
-                ephemeral_salt.copy_from_slice(&q_proto.ephemeral_salt);
-            }
+            ephemeral_salt.copy_from_slice(&q_proto.ephemeral_salt);
             let mut commitment_hash = [0u8; 32];
-            if q_proto.commitment_hash.len() == 32 {
-                commitment_hash.copy_from_slice(&q_proto.commitment_hash);
-            }
+            commitment_hash.copy_from_slice(&q_proto.commitment_hash);
             quorum_slots.push(QuorumRecoverySlot {
                 slot_id: q_proto.slot_id,
                 threshold_m: q_proto.threshold_m,
@@ -516,7 +533,7 @@ impl ContainerHeader {
             custom_metadata,
         };
 
-        // 5. Verify Header-MAC if key is supplied
+        // 5. Verify Header-MAC against the exact wire fields
         if let Some(key) = mac_key {
             let canonical_payload = header.canonical_payload();
             verify_header_mac(key, &canonical_payload, &header.header_mac)?;
@@ -737,7 +754,8 @@ mod tests {
     fn test_find_sfx_trailer_exact_and_shifted() {
         let stub_len = 100u64;
         let payload_len = 500u64;
-        let binary = vec![0u8; (stub_len + payload_len) as usize];
+        let total_len = usize::try_from(stub_len + payload_len).unwrap();
+        let binary = vec![0u8; total_len];
 
         let mut trailer = [0u8; 64];
         trailer[0..8].copy_from_slice(&stub_len.to_le_bytes());

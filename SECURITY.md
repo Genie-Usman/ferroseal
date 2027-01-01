@@ -12,11 +12,11 @@
 
 ### What FerroSeal Protects Against
 - **Confidentiality at rest & in transit:** Payloads are encrypted with a fresh random 256-bit Data Encryption Key (DEK) per container using `AES-256-GCM` or `ChaCha20-Poly1305`.
-- **Chunk tampering, reordering, duplication, and truncation:** Each chunk derives a unique 96-bit nonce and binds `FileID || ChunkIndex || IsFinalChunk || ChunkLength` into the AEAD Associated Data (AAD).
+- **Chunk tampering, reordering, duplication, and truncation:** Each chunk derives a unique 96-bit nonce (`Base_IV XOR (ChunkIndex_BE << 32)`) and binds `FileID (16B) || Version_BE (2B) || ChunkIndex_BE (8B) || Flags (1B)` (27 bytes) into the AEAD Associated Data (AAD), and rejects trailing unauthenticated bytes after the final chunk.
 - **Header tampering:** Metadata and recipient slots are integrity-checked with an HMAC-SHA256 Header-MAC verified in constant time.
 - **Offline brute-force attacks:** Passphrase slots use `Argon2id` (default `m = 64 MiB`, `t = 3`, `p = 4`) with a random salt per container.
 - **Harvest-now-decrypt-later (quantum adversaries):** Hybrid recipient slots combine classical `X25519` and NIST FIPS 203 `ML-KEM-768` via an HKDF combiner so confidentiality holds as long as at least one primitive remains unbroken.
-- **Key residency in RAM / swap:** Key material is wrapped in `Zeroizing` / `SecretKey` types and best-effort locked in physical RAM via `mlock` (Unix) / `VirtualLock` (Windows).
+- **Key residency in RAM / swap:** Key material is wrapped in `Zeroizing` / `SecretKey` types (`ZeroizeOnDrop`) generated from `OsRng`, and streaming chunk buffers (`ZeroizingBuffer`) are best-effort locked in physical RAM via `mlock` (Unix) / `VirtualLock` (Windows) and zeroized before unlocking.
 
 ### Non-Goals & Out of Scope
 - **Compromised host OS:** FerroSeal cannot defend against rootkits, keyloggers, or privileged memory inspection on an already compromised machine.
@@ -27,7 +27,7 @@
 
 ## Unsafe Code Policy
 
-- Pure cryptographic and CLI crates (`ferroseal-crypto-agility`, `ferroseal-cli`, `ferroseal-fuse`, `ferroseal-kms-vault`) enforce `#![forbid(unsafe_code)]`.
+- Pure cryptographic and CLI crates (`ferroseal-crypto-agility`, `ferroseal-cli`, `ferroseal-wasm`, `ferroseal-fuse`, `ferroseal-kms-vault`) enforce `#![forbid(unsafe_code)]`.
 - Every remaining `unsafe` block is isolated to OS memory locking (`ferroseal-core/src/memory/locked.rs`), POSIX UID lookup (`ferroseal-local-kms/src/policy.rs`), the C-ABI boundary (`ferroseal-ffi`), or Win32 process launching (`ferroseal-sfx`), and requires an explicit `// SAFETY:` justification.
 
 ---

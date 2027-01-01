@@ -10,7 +10,7 @@ use rand::RngCore;
 use std::fs::File;
 use std::io::Write;
 
-/// Execute the `epkg quorum` command hierarchy.
+/// Execute the `ferroseal quorum` command hierarchy.
 ///
 /// # Errors
 /// Returns error on invalid threshold parameters, I/O failures, or corrupted shares.
@@ -72,8 +72,23 @@ fn run_split(args: QuorumSplitArgs, json_mode: bool, quiet_mode: bool) -> Result
             let file_name = format!("share_{}_of_{}.epkgshare", idx + 1, args.shares);
             let file_path = dir.join(file_name);
 
-            let mut f = File::create(&file_path)
-                .with_context(|| format!("Failed to create share file: {:?}", file_path))?;
+            let mut f = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&file_path)
+                }
+                #[cfg(not(unix))]
+                {
+                    File::create(&file_path)
+                }
+            }
+            .with_context(|| format!("Failed to create share file: {:?}", file_path))?;
 
             writeln!(f, "# .epkg Break-Glass Emergency Recovery Share")?;
             writeln!(

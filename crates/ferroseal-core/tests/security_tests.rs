@@ -303,3 +303,34 @@ fn test_wrong_dek_fails() {
 
     assert!(matches!(result, Err(CoreError::HeaderMacMismatch)));
 }
+
+#[test]
+fn test_trailing_unauthenticated_bytes_rejected() {
+    let dek = SecretKey::generate();
+    let mut header = ContainerHeader::new(
+        CipherSuite::Aes256Gcm,
+        4096,
+        dek.as_bytes().to_vec(),
+        [0u8; 16],
+        64 * 1024,
+        3,
+        4,
+    );
+
+    let plaintext = b"Strict EOF check after FINAL chunk";
+    let mut encrypted = Vec::new();
+    encrypt_stream(
+        &mut Cursor::new(plaintext),
+        &mut encrypted,
+        &dek,
+        &mut header,
+    )
+    .unwrap();
+
+    // Append unauthenticated trailing bytes after FINAL chunk
+    encrypted.extend_from_slice(b"TRAILING_JUNK");
+
+    let mut decrypted = Vec::new();
+    let result = decrypt_stream(&mut Cursor::new(&encrypted), &mut decrypted, &dek);
+    assert!(matches!(result, Err(CoreError::AuthFailure)));
+}

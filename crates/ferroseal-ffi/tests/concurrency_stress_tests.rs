@@ -15,6 +15,7 @@ fn test_multithreaded_c_abi_concurrency_stress() {
             let pass_str = format!("ConcurrencyPassword_Thread_{thread_idx}!");
             let pass_c = CString::new(pass_str).unwrap();
 
+            // SAFETY: Each thread creates, uses, and frees its own isolated C-ABI provider and output buffers.
             unsafe {
                 let mut provider: *mut EpkgKeyProvider = ptr::null_mut();
                 let code = epkg_passphrase_provider_create(

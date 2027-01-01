@@ -1,12 +1,13 @@
 /**
  * @file epkg.h
  * @brief FerroSeal (.epkg) Post-Quantum Streaming Encryption Engine C-ABI Header
- * @version 0.2.0
+ * @version 0.2.1
  */
 
 #ifndef EPKG_H
 #define EPKG_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -41,13 +42,18 @@ typedef enum EpkgCipherSuite {
 typedef struct EpkgKeyProvider EpkgKeyProvider;
 
 /**
+ * Opaque handle representing an in-memory decrypted virtual package archive.
+ */
+typedef struct EpkgPackageArchive EpkgPackageArchive;
+
+/**
  * Copy the last error message for the current calling thread into the user-supplied buffer.
  * @return Length in bytes written (excluding null terminator), or 0 if no error was set.
  */
 int32_t epkg_last_error_message(char *buf, size_t max_len);
 
 /**
- * Free a buffer previously allocated and returned by the epkg-ffi library.
+ * Free a buffer previously allocated and returned by the ferroseal-ffi library.
  */
 void epkg_free_buffer(uint8_t *ptr, size_t len);
 
@@ -152,6 +158,65 @@ EpkgErrorCode epkg_rotate_file(
     const EpkgKeyProvider *old_provider,
     const EpkgKeyProvider *new_provider
 );
+
+/**
+ * Open and decrypt an in-memory package archive from a .epkg container file.
+ */
+EpkgErrorCode epkg_package_open_file(
+    const char *container_path,
+    const EpkgKeyProvider *provider,
+    EpkgPackageArchive **out_package
+);
+
+/**
+ * Open and decrypt an in-memory package archive from a .epkg container buffer.
+ */
+EpkgErrorCode epkg_package_open_buffer(
+    const uint8_t *container_ptr,
+    size_t container_len,
+    const EpkgKeyProvider *provider,
+    EpkgPackageArchive **out_package
+);
+
+/**
+ * Retrieve the JSON-encoded manifest of the package archive.
+ * Caller MUST release out_json_ptr with epkg_free_buffer().
+ */
+EpkgErrorCode epkg_package_list_manifest(
+    const EpkgPackageArchive *package,
+    uint8_t **out_json_ptr,
+    size_t *out_json_len
+);
+
+/**
+ * Read an individual file entry from the package archive into memory.
+ * Caller MUST release out_buf_ptr with epkg_free_buffer().
+ */
+EpkgErrorCode epkg_package_read_entry(
+    const EpkgPackageArchive *package,
+    const char *relative_path,
+    uint8_t **out_buf_ptr,
+    size_t *out_buf_len
+);
+
+/**
+ * Resolve and read a Python module by dot-separated name (e.g. "mypackage.core").
+ * Caller MUST release out_buf_ptr with epkg_free_buffer().
+ */
+EpkgErrorCode epkg_package_read_python_module(
+    const EpkgPackageArchive *package,
+    const char *module_name,
+    bool *out_is_pkg,
+    char *out_rel_path_buf,
+    size_t rel_path_buf_len,
+    uint8_t **out_buf_ptr,
+    size_t *out_buf_len
+);
+
+/**
+ * Free an opaque EpkgPackageArchive handle allocated by this library.
+ */
+void epkg_package_free(EpkgPackageArchive *package);
 
 #ifdef __cplusplus
 }

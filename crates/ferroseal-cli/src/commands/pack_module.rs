@@ -110,8 +110,23 @@ pub fn execute(args: PackModuleArgs, json_mode: bool, quiet_mode: bool) -> Resul
 
             for (idx, share) in shares.iter().enumerate() {
                 let file_path = out_dir.join(format!("share_{}_of_{}.epkgshare", idx + 1, n));
-                let mut f = File::create(&file_path)
-                    .with_context(|| format!("Failed to write share file: {:?}", file_path))?;
+                let mut f = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open(&file_path)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        File::create(&file_path)
+                    }
+                }
+                .with_context(|| format!("Failed to write share file: {:?}", file_path))?;
                 writeln!(f, "# .epkg Break-Glass Emergency Recovery Share")?;
                 writeln!(f, "# Quorum: {}-of-{} required to recover secret", m, n)?;
                 writeln!(f, "# Slot ID: {}", hex::encode(slot.slot_id.as_slice()))?;
@@ -261,11 +276,25 @@ fn parse_quorum_spec(spec: &str) -> Result<(u8, u8)> {
         trimmed.split(':').collect()
     } else if trimmed.contains('/') {
         trimmed.split('/').collect()
+    } else if trimmed.contains(',') {
+        trimmed.split(',').collect()
     } else {
-        bail!("Invalid quorum format: expected M:N");
+        bail!("Invalid quorum format: expected 'M:N' or 'M/N' (e.g. 3:5)");
     };
+
+    if parts.len() != 2 {
+        bail!("Invalid quorum format: expected 'M:N' (e.g. 3:5)");
+    }
 
     let m: u8 = parts[0].trim().parse().context("Invalid threshold M")?;
     let n: u8 = parts[1].trim().parse().context("Invalid total shares N")?;
+
+    if m < 2 {
+        bail!("Threshold M must be at least 2");
+    }
+    if n < m {
+        bail!("Total shares N ({n}) cannot be less than threshold M ({m})");
+    }
+
     Ok((m, n))
 }

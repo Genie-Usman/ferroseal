@@ -67,15 +67,22 @@ impl AuditEvent {
         status: AuditStatus,
         previous_hash: &str,
     ) -> String {
+        fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        }
+
         let mut hasher = Sha256::new();
         hasher.update(sequence.to_be_bytes());
-        hasher.update(timestamp.as_bytes());
-        hasher.update(user.as_bytes());
+        update_len_prefixed(&mut hasher, timestamp.as_bytes());
+        update_len_prefixed(&mut hasher, user.as_bytes());
         hasher.update(process_id.to_be_bytes());
-        hasher.update(key_id.as_bytes());
-        hasher.update(format!("{action:?}").as_bytes());
-        hasher.update(format!("{status:?}").as_bytes());
-        hasher.update(previous_hash.as_bytes());
+        update_len_prefixed(&mut hasher, key_id.as_bytes());
+        let action_str = format!("{action:?}");
+        update_len_prefixed(&mut hasher, action_str.as_bytes());
+        let status_str = format!("{status:?}");
+        update_len_prefixed(&mut hasher, status_str.as_bytes());
+        update_len_prefixed(&mut hasher, previous_hash.as_bytes());
         hex::encode(hasher.finalize())
     }
 
@@ -95,7 +102,8 @@ impl AuditEvent {
         };
 
         format!(
-            "CEF:0|Encryptor|epkg|0.1.0|{:?}|Key Operation {:?}|{}|suser={} spid={} cs1Label=KeyID cs1={} cs2Label=EntryHash cs2={} cs3Label=PrevHash cs3={} msg={}",
+            "CEF:0|FerroSeal|ferroseal|{}|{:?}|Key Operation {:?}|{}|suser={} spid={} cs1Label=KeyID cs1={} cs2Label=EntryHash cs2={} cs3Label=PrevHash cs3={} msg={}",
+            env!("CARGO_PKG_VERSION"),
             self.action, self.status, severity, self.user, self.process_id, self.key_id, self.entry_hash, self.previous_hash, self.timestamp
         )
     }
@@ -104,7 +112,7 @@ impl AuditEvent {
     #[must_use]
     pub fn to_syslog(&self) -> String {
         format!(
-            "<134>1 {} localhost epkg {} ID{} [audit@epkg user=\"{}\" key=\"{}\" action=\"{:?}\" status=\"{:?}\" hash=\"{}\" prev=\"{}\"] Cryptographic audit event",
+            "<134>1 {} localhost ferroseal {} ID{} [audit@ferroseal user=\"{}\" key=\"{}\" action=\"{:?}\" status=\"{:?}\" hash=\"{}\" prev=\"{}\"] Cryptographic audit event",
             self.timestamp, self.process_id, self.sequence, self.user, self.key_id, self.action, self.status, self.entry_hash, self.previous_hash
         )
     }

@@ -19,9 +19,11 @@ use base64::prelude::*;
 use ferroseal_core::error::{CoreError, Result};
 use ferroseal_core::memory::SecretKey;
 use ferroseal_local_kms::KmsProvider;
+use secrecy::ExposeSecret;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Vault Transit KMS Provider implementing `ferroseal_local_kms::KmsProvider`.
 pub struct VaultKmsProvider {
@@ -67,6 +69,43 @@ impl VaultKmsProvider {
         self.timeout = timeout;
         self
     }
+
+    /// Resolve a live Vault client token (direct token or AppRole login via `/v1/auth/approle/login`).
+    fn resolve_client_token(
+        &self,
+        client: &reqwest::blocking::Client,
+    ) -> Result<Zeroizing<String>> {
+        match &self.auth {
+            VaultAuth::Token(tok) => Ok(Zeroizing::new(tok.expose_secret().to_string())),
+            VaultAuth::AppRole { role_id, secret_id } => {
+                let login_url = format!(
+                    "{}/v1/auth/approle/login",
+                    self.vault_url.trim_end_matches('/')
+                );
+                let login_payload = json!({
+                    "role_id": role_id,
+                    "secret_id": secret_id.expose_secret(),
+                });
+                let resp = client
+                    .post(&login_url)
+                    .json(&login_payload)
+                    .send()
+                    .map_err(|e| {
+                        CoreError::CryptoError(format!("Vault AppRole login failed / timeout: {e}"))
+                    })?;
+                if !resp.status().is_success() {
+                    return Err(CoreError::AuthFailure);
+                }
+                let resp_json: serde_json::Value = resp.json().map_err(|e| {
+                    CoreError::CryptoError(format!("Invalid Vault AppRole JSON response: {e}"))
+                })?;
+                let token = resp_json["auth"]["client_token"]
+                    .as_str()
+                    .ok_or(CoreError::AuthFailure)?;
+                Ok(Zeroizing::new(token.to_string()))
+            }
+        }
+    }
 }
 
 impl KmsProvider for VaultKmsProvider {
@@ -99,14 +138,15 @@ impl KmsProvider for VaultKmsProvider {
             self.transit_key_name
         );
 
-        let plaintext_b64 = BASE64_STANDARD.encode(dek.as_bytes());
+        let token = self.resolve_client_token(&client)?;
+        let plaintext_b64 = Zeroizing::new(BASE64_STANDARD.encode(dek.as_bytes()));
         let payload = json!({
-            "plaintext": plaintext_b64
+            "plaintext": plaintext_b64.as_str()
         });
 
         let resp = client
             .post(&url)
-            .header("X-Vault-Token", self.auth.client_token())
+            .header("X-Vault-Token", token.as_str())
             .json(&payload)
             .send()
             .map_err(|e| {
@@ -152,13 +192,14 @@ impl KmsProvider for VaultKmsProvider {
             self.transit_key_name
         );
 
+        let token = self.resolve_client_token(&client)?;
         let payload = json!({
             "ciphertext": ct_str
         });
 
         let resp = client
             .post(&url)
-            .header("X-Vault-Token", self.auth.client_token())
+            .header("X-Vault-Token", token.as_str())
             .json(&payload)
             .send()
             .map_err(|e| {
@@ -173,21 +214,28 @@ impl KmsProvider for VaultKmsProvider {
             .json()
             .map_err(|e| CoreError::CryptoError(format!("Invalid Vault JSON response: {e}")))?;
 
-        let plaintext_b64 = resp_json["data"]["plaintext"]
-            .as_str()
-            .ok_or_else(|| CoreError::CryptoError("Missing plaintext in Vault response".into()))?;
+        let plaintext_b64 = Zeroizing::new(
+            resp_json["data"]["plaintext"]
+                .as_str()
+                .ok_or_else(|| {
+                    CoreError::CryptoError("Missing plaintext in Vault response".into())
+                })?
+                .to_string(),
+        );
 
-        let raw_bytes = BASE64_STANDARD
-            .decode(plaintext_b64)
-            .map_err(|_| CoreError::AuthFailure)?;
+        let raw_bytes = Zeroizing::new(
+            BASE64_STANDARD
+                .decode(plaintext_b64.as_str())
+                .map_err(|_| CoreError::AuthFailure)?,
+        );
 
         if raw_bytes.len() != 32 {
             return Err(CoreError::AuthFailure);
         }
 
-        let mut key_arr = [0u8; 32];
+        let mut key_arr = Zeroizing::new([0u8; 32]);
         key_arr.copy_from_slice(&raw_bytes);
-        Ok(SecretKey::new(key_arr))
+        Ok(SecretKey::new(*key_arr))
     }
 
     fn fingerprint(&self) -> Result<String> {

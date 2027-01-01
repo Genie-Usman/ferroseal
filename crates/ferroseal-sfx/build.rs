@@ -10,14 +10,14 @@ fn main() {
         res.set("OriginalFilename", "ferroseal-sfx.exe");
         res.set("CompanyName", "FerroSeal Contributors");
         res.set("LegalCopyright", "Dual-licensed under MIT OR Apache-2.0");
-        res.set("ProductVersion", "0.2.0.0");
-        res.set("FileVersion", "0.2.0.0");
+        res.set("ProductVersion", "0.2.1.0");
+        res.set("FileVersion", "0.2.1.0");
 
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-      version="0.2.0.0"
+      version="0.2.1.0"
       processorArchitecture="*"
       name="FerroSeal.SfxLauncher"
       type="win32"

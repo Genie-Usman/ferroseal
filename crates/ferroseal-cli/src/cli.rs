@@ -371,7 +371,7 @@ pub struct PackArgs {
     /// Target executable or script file to protect
     pub input: PathBuf,
 
-    /// Output standalone SFX executable path (defaults to <name>_protected.exe)
+    /// Output standalone SFX executable path (defaults to `<name>_protected.exe`)
     pub output: Option<PathBuf>,
 
     /// Passphrase for Argon2id key derivation (prompts securely if omitted)

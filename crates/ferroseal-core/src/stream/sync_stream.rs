@@ -12,6 +12,7 @@ use crate::error::{CoreError, Result};
 use crate::format::ContainerHeader;
 use crate::memory::{SecretKey, ZeroizingBuffer};
 use std::io::{ErrorKind, Read, Write};
+use zeroize::Zeroizing;
 
 /// Streaming encryption context for standard synchronous I/O.
 pub struct SyncEncryptor;
@@ -169,14 +170,14 @@ impl SyncDecryptor {
             // Attempt decryption with intermediate chunk AAD
             let intermediate_aad =
                 ChunkAad::new(header.file_id, header.version, chunk_index, false).to_bytes();
-            let mut decrypt_buf = chunk_data.clone();
+            let mut decrypt_buf = Zeroizing::new(chunk_data.clone());
 
             if cipher
                 .decrypt(&nonce, &intermediate_aad, &mut decrypt_buf)
                 .is_ok()
             {
                 // Verified as intermediate chunk -> Decompress after AEAD verification
-                let plaintext = Self::decode_chunk(&header, &decrypt_buf)?;
+                let plaintext = Zeroizing::new(Self::decode_chunk(&header, &decrypt_buf)?);
                 writer.write_all(&plaintext)?;
                 total_plaintext_bytes += plaintext.len() as u64;
                 chunk_index += 1;
@@ -186,14 +187,14 @@ impl SyncDecryptor {
             // Attempt decryption with final chunk AAD
             let final_aad =
                 ChunkAad::new(header.file_id, header.version, chunk_index, true).to_bytes();
-            let mut final_decrypt_buf = chunk_data;
+            let mut final_decrypt_buf = Zeroizing::new(chunk_data);
 
             if cipher
                 .decrypt(&nonce, &final_aad, &mut final_decrypt_buf)
                 .is_ok()
             {
                 // Verified as final chunk -> Decompress after AEAD verification
-                let plaintext = Self::decode_chunk(&header, &final_decrypt_buf)?;
+                let plaintext = Zeroizing::new(Self::decode_chunk(&header, &final_decrypt_buf)?);
                 writer.write_all(&plaintext)?;
                 total_plaintext_bytes += plaintext.len() as u64;
                 saw_final_chunk = true;
@@ -206,6 +207,12 @@ impl SyncDecryptor {
 
         if !saw_final_chunk {
             return Err(CoreError::TruncatedStream);
+        }
+
+        // Reject trailing unauthenticated bytes appended after the authenticated FINAL frame
+        let mut trailing = [0u8; 1];
+        if reader.read(&mut trailing)? != 0 {
+            return Err(CoreError::AuthFailure);
         }
 
         writer.flush()?;

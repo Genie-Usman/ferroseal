@@ -22,7 +22,8 @@ const X25519_SLOT_NONCE: [u8; 12] = [0xCC; 12];
 const X25519_SLOT_AAD: &[u8] = b"epkg-slot-x25519-v3";
 const X25519_SLOT_INFO: &[u8] = b"epkg-x25519-slot-kek-v1";
 
-pub(crate) const PASSPHRASE_SLOT_NONCE: [u8; 12] = [0xAA; 12];
+/// Legacy v0.1/v0.2 static nonce retained exclusively for backward-compatible unwrapping of 48-byte slots.
+pub(crate) const LEGACY_PASSPHRASE_SLOT_NONCE: [u8; 12] = [0xAA; 12];
 pub(crate) const PASSPHRASE_SLOT_AAD: &[u8] = b"epkg-slot-passphrase-v3";
 
 /// Encode an X25519 public key as a formatted string `epkg-pub:<hex>`.
@@ -119,6 +120,11 @@ impl MultiRecipientEnvelope {
 
         let recipient_pk = X25519PublicKey::from(*recipient_pk_bytes);
         let ss = eph_sk.diffie_hellman(&recipient_pk);
+        if !ss.was_contributory() {
+            return Err(CoreError::CryptoError(
+                "Rejecting non-contributory (low-order) X25519 recipient public key".into(),
+            ));
+        }
 
         // Derive KEK via HKDF-SHA256
         let mut salt = Vec::with_capacity(64);
@@ -168,6 +174,9 @@ impl MultiRecipientEnvelope {
         let my_sk = X25519StaticSecret::from(*sk_bytes);
         let my_pk = X25519PublicKey::from(&my_sk);
         let ss = my_sk.diffie_hellman(&eph_pk);
+        if !ss.was_contributory() {
+            return Err(CoreError::AuthFailure);
+        }
 
         let mut salt = Vec::with_capacity(64);
         salt.extend_from_slice(eph_pk.as_bytes());
@@ -211,12 +220,15 @@ impl MultiRecipientEnvelope {
         )?;
 
         let cipher = create_cipher(CipherSuite::Aes256Gcm, &kek);
-        let mut wrapped_dek = dek.as_bytes().to_vec();
-        cipher.encrypt(
-            &PASSPHRASE_SLOT_NONCE,
-            PASSPHRASE_SLOT_AAD,
-            &mut wrapped_dek,
-        )?;
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+
+        let mut ct = Zeroizing::new(dek.as_bytes().to_vec());
+        cipher.encrypt(&nonce, PASSPHRASE_SLOT_AAD, &mut ct)?;
+
+        let mut wrapped_dek = Vec::with_capacity(12 + ct.len());
+        wrapped_dek.extend_from_slice(&nonce);
+        wrapped_dek.extend_from_slice(&ct);
 
         let mut hasher = Sha256::new();
         hasher.update(b"passphrase-recipient:");
@@ -271,29 +283,9 @@ impl MultiRecipientEnvelope {
             parallelism,
         )?;
 
-        // Try standard slot AAD first
-        let cipher = create_cipher(CipherSuite::Aes256Gcm, &kek);
-        let mut buffer = Zeroizing::new(slot.wrapped_dek.clone());
-
-        if cipher
-            .decrypt(&PASSPHRASE_SLOT_NONCE, PASSPHRASE_SLOT_AAD, &mut buffer)
-            .is_ok()
-            && buffer.len() == 32
-        {
-            let mut key = Zeroizing::new([0u8; 32]);
-            key.copy_from_slice(&buffer);
-            return Ok(SecretKey::new(*key));
-        }
-
-        // Try legacy provider unwrapping
-        let legacy_provider = crate::argon::PassphraseProvider::new(
-            passphrase,
-            slot.kdf_salt,
-            memory_kib,
-            iterations,
-            parallelism,
-        )?;
-        legacy_provider.unwrap_key(&slot.wrapped_dek)
+        // Reuse the derived KEK across current (60B nonce-prefixed) and legacy (48B) formats
+        // without running Argon2id a second time on wrong passphrases.
+        PassphraseProvider::unwrap_with_kek(&kek, &slot.wrapped_dek)
     }
 
     /// Automatically search all slots in a container header and unwrap the DEK using the first matching key material.

@@ -2,6 +2,7 @@
 
 use ferroseal_core::CipherSuite;
 use ferroseal_local_kms::KmsProvider;
+use zeroize::Zeroizing;
 
 /// Return codes for all C-ABI export functions.
 #[repr(C)]
@@ -56,7 +57,7 @@ impl EpkgCipherSuite {
 /// Opaque handle representing a Key Management Provider (Passphrase, Keyfile, or Keystore).
 pub struct EpkgKeyProvider {
     pub(crate) inner: Box<dyn KmsProvider>,
-    pub(crate) passphrase: Option<String>,
+    pub(crate) passphrase: Option<Zeroizing<String>>,
 }
 
 impl EpkgKeyProvider {
@@ -74,7 +75,7 @@ impl EpkgKeyProvider {
     pub fn with_passphrase(provider: Box<dyn KmsProvider>, passphrase: impl Into<String>) -> Self {
         Self {
             inner: provider,
-            passphrase: Some(passphrase.into()),
+            passphrase: Some(Zeroizing::new(passphrase.into())),
         }
     }
 
@@ -89,7 +90,7 @@ impl EpkgKeyProvider {
         if let Some(ref pass) = self.passphrase {
             if let Ok(dek) = ferroseal_local_kms::MultiRecipientEnvelope::unwrap_from_header(
                 header,
-                Some(pass),
+                Some(pass.as_str()),
                 None,
                 None,
             ) {

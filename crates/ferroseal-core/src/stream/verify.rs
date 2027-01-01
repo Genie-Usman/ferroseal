@@ -1,7 +1,8 @@
-//! High-throughput, non-decrypting container integrity verification routine.
+//! High-throughput, non-writing container integrity verification routine.
 //!
 //! Validates Header-MAC, chunk framing, AEAD authentication tags, and stream termination
-//! without allocating plaintext buffers or executing decompression.
+//! while immediately zeroizing temporary decrypted chunk buffers without writing plaintext
+//! to disk or executing decompression.
 
 use crate::compress::CompressionAlgorithm;
 use crate::crypto::{create_cipher, derive_chunk_nonce, ChunkAad, CipherSuite};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "parallel")]
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
+use zeroize::Zeroizing;
 
 /// Cryptographic verification outcome and container metadata report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +88,7 @@ impl SyncVerifier {
             // Attempt verification with intermediate chunk AAD
             let intermediate_aad =
                 ChunkAad::new(header.file_id, header.version, chunk_index, false).to_bytes();
-            let mut decrypt_buf = chunk_data.clone();
+            let mut decrypt_buf = Zeroizing::new(chunk_data.clone());
 
             if cipher
                 .decrypt(&nonce, &intermediate_aad, &mut decrypt_buf)
@@ -99,7 +101,7 @@ impl SyncVerifier {
             // Attempt verification with final chunk AAD
             let final_aad =
                 ChunkAad::new(header.file_id, header.version, chunk_index, true).to_bytes();
-            let mut final_decrypt_buf = chunk_data;
+            let mut final_decrypt_buf = Zeroizing::new(chunk_data);
 
             if cipher
                 .decrypt(&nonce, &final_aad, &mut final_decrypt_buf)
@@ -115,6 +117,12 @@ impl SyncVerifier {
 
         if !saw_final_chunk {
             return Err(CoreError::TruncatedStream);
+        }
+
+        // Reject trailing unauthenticated bytes appended after the authenticated FINAL frame
+        let mut trailing = [0u8; 1];
+        if reader.read(&mut trailing)? != 0 {
+            return Err(CoreError::AuthFailure);
         }
 
         Ok(VerificationReport {
@@ -264,7 +272,7 @@ impl ParallelStreamVerifier {
             // Check intermediate AAD
             let intermediate_aad =
                 ChunkAad::new(file_id, version, job.chunk_index, false).to_bytes();
-            let mut decrypt_buf = job.ciphertext.clone();
+            let mut decrypt_buf = Zeroizing::new(job.ciphertext.clone());
 
             if cipher
                 .decrypt(&nonce, &intermediate_aad, &mut decrypt_buf)
@@ -285,7 +293,7 @@ impl ParallelStreamVerifier {
 
             // Check final AAD
             let final_aad = ChunkAad::new(file_id, version, job.chunk_index, true).to_bytes();
-            let mut final_decrypt_buf = job.ciphertext;
+            let mut final_decrypt_buf = Zeroizing::new(job.ciphertext);
 
             if cipher
                 .decrypt(&nonce, &final_aad, &mut final_decrypt_buf)
@@ -356,6 +364,11 @@ impl ParallelStreamVerifier {
                     }
                 }
             }
+        }
+
+        // Reject any trailing data/chunks beyond the authenticated FINAL chunk
+        if !buffer.is_empty() || res_rx.recv().is_ok() {
+            return Err(CoreError::AuthFailure);
         }
 
         Ok(VerificationReport {

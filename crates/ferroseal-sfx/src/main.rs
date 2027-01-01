@@ -95,17 +95,8 @@ fn main() {
         exit_with_error(&format!("Failed to read payload: {e}"), is_interactive);
     }
 
-    // 4. Parse Container Header
-    let mut container_cursor = Cursor::new(&container_bytes);
-    let mut peek_buf = vec![0u8; 1024];
-    let n = match container_cursor.read(&mut peek_buf) {
-        Ok(n) => n,
-        Err(e) => {
-            exit_with_error(&format!("Corrupted container: {e}"), is_interactive);
-        }
-    };
-
-    let header = match ContainerHeader::read_from(&mut Cursor::new(&peek_buf[..n]), None) {
+    // 4. Parse Container Header directly from the full payload buffer (supports headers > 1 KiB)
+    let header = match ContainerHeader::read_from(&mut Cursor::new(&container_bytes), None) {
         Ok(h) => h,
         Err(e) => {
             exit_with_error(&format!("Corrupted container header: {e}"), is_interactive);
@@ -454,7 +445,11 @@ fn execute_target_process(
             .encode_wide()
             .chain(Some(0))
             .collect();
-        let params_str = args.join(" ");
+        let params_str = args
+            .iter()
+            .map(|a| quote_windows_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
         let params: Vec<u16> = std::ffi::OsStr::new(&params_str)
             .encode_wide()
             .chain(Some(0))
@@ -552,8 +547,46 @@ fn print_stub_info() {
             .bold()
     );
     println!(
-        "This binary is an SFX stub. Use `epkg pack` to attach an encrypted application payload."
+        "This binary is an SFX stub. Use `ferroseal pack` to attach an encrypted application payload."
     );
+}
+
+#[cfg(windows)]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 fn exit_with_error(msg: &str, is_interactive: bool) -> ! {

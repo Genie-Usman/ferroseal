@@ -18,7 +18,6 @@ impl PackageArchive {
     ///
     /// # Errors
     /// Returns `CoreError` if magic header is invalid, framing is truncated, or manifest fails to parse.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn parse(buffer: Vec<u8>) -> Result<Self> {
         if buffer.len() < 12 {
             return Err(CoreError::InvalidHeader(
@@ -32,20 +31,22 @@ impl PackageArchive {
             ));
         }
 
-        let manifest_len = u32::from_be_bytes(
+        let manifest_len_u32 = u32::from_be_bytes(
             buffer[8..12]
                 .try_into()
                 .map_err(|_| CoreError::InvalidHeader("Failed to read manifest length".into()))?,
-        ) as usize;
+        );
+        let manifest_len = usize::try_from(manifest_len_u32).map_err(|_| {
+            CoreError::InvalidHeader("Manifest length exceeds platform usize".into())
+        })?;
 
-        let manifest_end = 12 + manifest_len;
-        if buffer.len() < manifest_end {
-            return Err(CoreError::InvalidHeader(
-                "Truncated package manifest data".into(),
-            ));
-        }
+        let manifest_end = 12usize
+            .checked_add(manifest_len)
+            .ok_or_else(|| CoreError::InvalidHeader("Package manifest length overflow".into()))?;
+        let manifest_json = buffer
+            .get(12..manifest_end)
+            .ok_or_else(|| CoreError::InvalidHeader("Truncated package manifest data".into()))?;
 
-        let manifest_json = &buffer[12..manifest_end];
         let manifest: PackageManifest = serde_json::from_slice(manifest_json).map_err(|e| {
             CoreError::InvalidHeader(format!("Corrupted package manifest JSON: {e}"))
         })?;
@@ -85,7 +86,6 @@ impl PackageArchive {
     ///
     /// # Errors
     /// Returns `CoreError` if entry not found or file bounds exceed payload stream.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn read_entry(&self, path: &str) -> Result<&[u8]> {
         let entry = self.get_entry(path).ok_or_else(|| {
             CoreError::Io(std::io::Error::new(
@@ -101,16 +101,26 @@ impl PackageArchive {
             )));
         }
 
-        let start = self.payload_offset + entry.offset as usize;
-        let end = start + entry.size as usize;
+        let entry_offset = usize::try_from(entry.offset).map_err(|_| {
+            CoreError::InvalidHeader(format!("Entry '{path}' offset exceeds platform usize"))
+        })?;
+        let entry_size = usize::try_from(entry.size).map_err(|_| {
+            CoreError::InvalidHeader(format!("Entry '{path}' size exceeds platform usize"))
+        })?;
 
-        if end > self.raw_buffer.len() {
-            return Err(CoreError::InvalidHeader(format!(
-                "Entry '{path}' bounds exceed archive size"
-            )));
-        }
+        let start = self
+            .payload_offset
+            .checked_add(entry_offset)
+            .ok_or_else(|| {
+                CoreError::InvalidHeader(format!("Entry '{path}' start offset overflow"))
+            })?;
+        let end = start.checked_add(entry_size).ok_or_else(|| {
+            CoreError::InvalidHeader(format!("Entry '{path}' end offset overflow"))
+        })?;
 
-        Ok(&self.raw_buffer[start..end])
+        self.raw_buffer.get(start..end).ok_or_else(|| {
+            CoreError::InvalidHeader(format!("Entry '{path}' bounds exceed archive size"))
+        })
     }
 
     /// Resolve and read a Python module by dot-separated specifier (e.g. "mypackage.submodule").

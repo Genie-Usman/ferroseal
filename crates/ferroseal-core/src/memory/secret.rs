@@ -21,12 +21,13 @@ impl SecretKey {
         Self { bytes }
     }
 
-    /// Generate a cryptographically secure random 256-bit key using `rand::thread_rng()`.
+    /// Generate a cryptographically secure random 256-bit key directly from the OS CSPRNG (`OsRng`).
     #[must_use]
     pub fn generate() -> Self {
+        use rand::rngs::OsRng;
         use rand::RngCore;
         let mut key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
+        OsRng.fill_bytes(&mut key);
         Self::new(key)
     }
 
@@ -59,10 +60,14 @@ impl fmt::Debug for SecretKey {
 
 /// A securely allocated, dynamically sized zeroizing buffer.
 ///
-/// Plaintext contents are automatically zeroized on drop.
+/// Plaintext contents are automatically zeroized while still page-locked,
+/// then unlocked before the underlying allocation is freed.
 pub struct ZeroizingBuffer {
+    // Field order matters: `locked` is declared BEFORE `data` so that even if
+    // `Drop::drop` did not clear `locked`, Rust would drop `locked` (calling
+    // `munlock`/`VirtualUnlock`) strictly before `data` is deallocated.
+    locked: Option<PageLockedBuffer>,
     data: Vec<u8>,
-    _locked: Option<PageLockedBuffer>,
 }
 
 impl ZeroizingBuffer {
@@ -70,50 +75,67 @@ impl ZeroizingBuffer {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         let mut data = Vec::with_capacity(capacity);
-        let locked = if capacity > 0 {
-            Some(PageLockedBuffer::new(data.as_mut_ptr(), capacity))
+        let locked = if data.capacity() > 0 {
+            // SAFETY: `data` owns the allocation for `data.capacity()` bytes and outlives `locked`.
+            Some(unsafe { PageLockedBuffer::new(data.as_mut_ptr(), data.capacity()) })
         } else {
             None
         };
-        Self {
-            data,
-            _locked: locked,
-        }
+        Self { locked, data }
     }
 
     /// Allocate a new zero-initialized zeroizing buffer of specified size.
     #[must_use]
     pub fn zeros(len: usize) -> Self {
         let mut data = vec![0u8; len];
-        let locked = if len > 0 {
-            Some(PageLockedBuffer::new(data.as_mut_ptr(), len))
+        let locked = if data.capacity() > 0 {
+            // SAFETY: `data` owns the allocation for `data.capacity()` bytes and outlives `locked`.
+            Some(unsafe { PageLockedBuffer::new(data.as_mut_ptr(), data.capacity()) })
         } else {
             None
         };
-        Self {
-            data,
-            _locked: locked,
-        }
+        Self { locked, data }
     }
 
     /// Create from existing vector, taking ownership.
     #[must_use]
     pub fn from_vec(mut vec: Vec<u8>) -> Self {
-        let len = vec.len();
-        let locked = if len > 0 {
-            Some(PageLockedBuffer::new(vec.as_mut_ptr(), len))
+        let locked = if vec.capacity() > 0 {
+            // SAFETY: `vec` owns the allocation for `vec.capacity()` bytes and outlives `locked`.
+            Some(unsafe { PageLockedBuffer::new(vec.as_mut_ptr(), vec.capacity()) })
         } else {
             None
         };
-        Self {
-            data: vec,
-            _locked: locked,
-        }
+        Self { locked, data: vec }
     }
 
-    /// Clear and resize the buffer.
+    /// Resize the buffer without leaking unzeroized copies or dangling page locks on reallocation.
     pub fn resize(&mut self, new_len: usize, value: u8) {
-        self.data.resize(new_len, value);
+        if new_len <= self.data.capacity() {
+            if new_len < self.data.len() {
+                self.data[new_len..].zeroize();
+            }
+            self.data.resize(new_len, value);
+            return;
+        }
+
+        // Reallocation required: allocate new locked backing buffer, copy data,
+        // zeroize & unlock old buffer before dropping it.
+        let mut new_data = vec![value; new_len];
+        let copy_len = self.data.len().min(new_len);
+        new_data[..copy_len].copy_from_slice(&self.data[..copy_len]);
+
+        let new_locked = if new_data.capacity() > 0 {
+            // SAFETY: `new_data` owns the allocation and will replace `self.data` below.
+            Some(unsafe { PageLockedBuffer::new(new_data.as_mut_ptr(), new_data.capacity()) })
+        } else {
+            None
+        };
+
+        self.data.zeroize();
+        self.locked = None; // Unlock old pages before freeing old `self.data`.
+        self.data = new_data;
+        self.locked = new_locked;
     }
 }
 
@@ -139,7 +161,10 @@ impl AsRef<[u8]> for ZeroizingBuffer {
 
 impl Drop for ZeroizingBuffer {
     fn drop(&mut self) {
+        // 1. Wipe plaintext bytes while pages are still locked.
         self.data.zeroize();
+        // 2. Release OS page lock strictly before `self.data` is freed.
+        self.locked = None;
     }
 }
 

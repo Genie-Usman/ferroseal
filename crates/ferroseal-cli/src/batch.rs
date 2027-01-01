@@ -235,7 +235,15 @@ pub fn decrypt_directory(
         let out_file = File::create(&dest_path)?;
         let mut writer = BufWriter::new(out_file);
 
-        let (_, bytes) = SyncDecryptor::decrypt(&mut reader, &mut writer, &dek)?;
+        let dec_res = SyncDecryptor::decrypt(&mut reader, &mut writer, &dek);
+        drop(writer);
+        let (_, bytes) = match dec_res {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest_path);
+                return Err(e.into());
+            }
+        };
         total_bytes.fetch_add(bytes, Ordering::Relaxed);
         progress.inc(1);
 

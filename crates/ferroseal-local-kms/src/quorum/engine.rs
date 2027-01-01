@@ -11,7 +11,8 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use zeroize::Zeroize;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -206,14 +207,18 @@ pub fn unwrap_from_quorum_slot(
     let mut mrk_bytes =
         reconstruct_secret(shares, Some(threshold_m)).map_err(|_| CoreError::AuthFailure)?;
 
-    // Verify commitment hash
+    // Verify commitment hash in constant time
     let mut hasher = Sha256::new();
     hasher.update(b"epkg-mrk-commitment-v1:");
     hasher.update(&slot.slot_id);
     hasher.update(mrk_bytes);
     let calculated_hash = hasher.finalize();
 
-    if calculated_hash.as_slice() != slot.commitment_hash.as_slice() {
+    if !bool::from(
+        calculated_hash
+            .as_slice()
+            .ct_eq(slot.commitment_hash.as_slice()),
+    ) {
         mrk_bytes.zeroize();
         return Err(CoreError::AuthFailure);
     }
@@ -225,7 +230,7 @@ pub fn unwrap_from_quorum_slot(
 
     // Decrypt DEK
     let cipher = create_cipher(CipherSuite::Aes256Gcm, &kek);
-    let mut buffer = slot.wrapped_dek.clone();
+    let mut buffer = Zeroizing::new(slot.wrapped_dek.clone());
     cipher
         .decrypt(&QUORUM_SLOT_NONCE, QUORUM_SLOT_AAD, &mut buffer)
         .map_err(|_| CoreError::AuthFailure)?;
@@ -234,9 +239,9 @@ pub fn unwrap_from_quorum_slot(
         return Err(CoreError::AuthFailure);
     }
 
-    let mut dek_arr = [0u8; 32];
+    let mut dek_arr = Zeroizing::new([0u8; 32]);
     dek_arr.copy_from_slice(&buffer);
-    Ok(SecretKey::new(dek_arr))
+    Ok(SecretKey::new(*dek_arr))
 }
 
 /// Automatically find a matching `QuorumRecoverySlot` in a container header and unwrap the DEK using the provided shares.
@@ -276,17 +281,17 @@ fn derive_hkdf_kek(ikm: &[u8], salt: &[u8], info: &[u8]) -> Result<SecretKey> {
     let mut prk_mac = HmacSha256::new_from_slice(salt)
         .map_err(|e| CoreError::CryptoError(format!("HKDF salt error: {e}")))?;
     prk_mac.update(ikm);
-    let prk = prk_mac.finalize().into_bytes();
+    let mut prk = Zeroizing::new([0u8; 32]);
+    prk.copy_from_slice(&prk_mac.finalize().into_bytes());
 
-    let mut okm_mac = HmacSha256::new_from_slice(&prk)
+    let mut okm_mac = HmacSha256::new_from_slice(&*prk)
         .map_err(|e| CoreError::CryptoError(format!("HKDF expand error: {e}")))?;
     okm_mac.update(info);
     okm_mac.update(&[0x01]);
-    let okm = okm_mac.finalize().into_bytes();
+    let mut okm = Zeroizing::new([0u8; 32]);
+    okm.copy_from_slice(&okm_mac.finalize().into_bytes());
 
-    let mut kek = [0u8; 32];
-    kek.copy_from_slice(&okm[..32]);
-    Ok(SecretKey::new(kek))
+    Ok(SecretKey::new(*okm))
 }
 
 #[cfg(test)]

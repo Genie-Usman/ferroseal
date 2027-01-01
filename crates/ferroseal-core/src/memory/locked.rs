@@ -22,8 +22,13 @@ impl PageLockedBuffer {
     ///
     /// If the OS returns an error (e.g., resource limits or unprivileged execution),
     /// this gracefully logs a diagnostic and continues without crashing.
+    ///
+    /// # Safety
+    /// If `ptr` is non-null and `len > 0`, the caller must guarantee that the memory range
+    /// `[ptr, ptr + len)` refers to a valid, live allocation and remains valid until this
+    /// `PageLockedBuffer` is dropped (so `munlock`/`VirtualUnlock` never operates on freed memory).
     #[must_use]
-    pub fn new(ptr: *mut u8, len: usize) -> Self {
+    pub unsafe fn new(ptr: *mut u8, len: usize) -> Self {
         if ptr.is_null() || len == 0 {
             return Self {
                 ptr,

@@ -245,10 +245,9 @@ pub unsafe extern "C" fn epkg_encrypt_buffer(
         return EpkgErrorCode::ErrCrypto;
     }
 
-    output_vec.shrink_to_fit();
-    *out_buf_len = output_vec.len();
-    *out_buf_ptr = output_vec.as_mut_ptr();
-    std::mem::forget(output_vec);
+    let (ptr, len) = buffer::into_ffi_buffer(output_vec);
+    *out_buf_len = len;
+    *out_buf_ptr = ptr;
 
     EpkgErrorCode::Ok
 }
@@ -303,10 +302,9 @@ pub unsafe extern "C" fn epkg_decrypt_buffer(
         return EpkgErrorCode::ErrAuthFailure;
     }
 
-    output_vec.shrink_to_fit();
-    *out_buf_len = output_vec.len();
-    *out_buf_ptr = output_vec.as_mut_ptr();
-    std::mem::forget(output_vec);
+    let (ptr, len) = buffer::into_ffi_buffer(output_vec);
+    *out_buf_len = len;
+    *out_buf_ptr = ptr;
 
     EpkgErrorCode::Ok
 }
@@ -392,7 +390,10 @@ pub unsafe extern "C" fn epkg_encrypt_file(
     }
     kms.update_header_kdf(&mut header);
 
-    if let Err(e) = SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header) {
+    let enc_res = SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header);
+    drop(writer);
+    if let Err(e) = enc_res {
+        let _ = std::fs::remove_file(out_str);
         set_last_error(format!("File encryption streaming failed: {e}"));
         return EpkgErrorCode::ErrCrypto;
     }
@@ -474,7 +475,10 @@ pub unsafe extern "C" fn epkg_decrypt_file(
     let mut full_reader = BufReader::new(in_file_full);
     let mut writer = BufWriter::new(out_file);
 
-    if let Err(e) = SyncDecryptor::decrypt(&mut full_reader, &mut writer, &dek) {
+    let dec_res = SyncDecryptor::decrypt(&mut full_reader, &mut writer, &dek);
+    drop(writer);
+    if let Err(e) = dec_res {
+        let _ = std::fs::remove_file(out_str);
         set_last_error(format!("File decryption authentication failed: {e}"));
         return EpkgErrorCode::ErrAuthFailure;
     }
@@ -538,7 +542,10 @@ pub unsafe extern "C" fn epkg_rotate_file(
     let old_kms = &*(*old_provider).inner;
     let new_kms = &*(*new_provider).inner;
 
-    if let Err(e) = ContainerRotator::rotate(&mut reader, &mut writer, old_kms, new_kms) {
+    let rot_res = ContainerRotator::rotate(&mut reader, &mut writer, old_kms, new_kms);
+    drop(writer);
+    if let Err(e) = rot_res {
+        let _ = std::fs::remove_file(out_str);
         set_last_error(format!("Key rotation failed: {e}"));
         return EpkgErrorCode::ErrAuthFailure;
     }
@@ -702,7 +709,7 @@ pub unsafe extern "C" fn epkg_package_list_manifest(
     }
 
     let archive = &(*package).inner;
-    let mut json_bytes = match serde_json::to_vec(archive.manifest()) {
+    let json_bytes = match serde_json::to_vec(archive.manifest()) {
         Ok(j) => j,
         Err(e) => {
             set_last_error(format!("Failed to serialize manifest to JSON: {e}"));
@@ -710,10 +717,9 @@ pub unsafe extern "C" fn epkg_package_list_manifest(
         }
     };
 
-    json_bytes.shrink_to_fit();
-    *out_json_len = json_bytes.len();
-    *out_json_ptr = json_bytes.as_mut_ptr();
-    std::mem::forget(json_bytes);
+    let (ptr, len) = buffer::into_ffi_buffer(json_bytes);
+    *out_json_len = len;
+    *out_json_ptr = ptr;
 
     EpkgErrorCode::Ok
 }
@@ -757,11 +763,9 @@ pub unsafe extern "C" fn epkg_package_read_entry(
         }
     };
 
-    let mut out_vec = data_slice.to_vec();
-    out_vec.shrink_to_fit();
-    *out_buf_len = out_vec.len();
-    *out_buf_ptr = out_vec.as_mut_ptr();
-    std::mem::forget(out_vec);
+    let (ptr, len) = buffer::into_ffi_buffer(data_slice.to_vec());
+    *out_buf_len = len;
+    *out_buf_ptr = ptr;
 
     EpkgErrorCode::Ok
 }
@@ -817,11 +821,9 @@ pub unsafe extern "C" fn epkg_package_read_python_module(
         *out_rel_path_buf.add(copy_len) = 0;
     }
 
-    let mut out_vec = data_slice.to_vec();
-    out_vec.shrink_to_fit();
-    *out_buf_len = out_vec.len();
-    *out_buf_ptr = out_vec.as_mut_ptr();
-    std::mem::forget(out_vec);
+    let (ptr, len) = buffer::into_ffi_buffer(data_slice.to_vec());
+    *out_buf_len = len;
+    *out_buf_ptr = ptr;
 
     EpkgErrorCode::Ok
 }
