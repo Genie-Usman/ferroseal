@@ -4,6 +4,15 @@ All notable changes to FerroSeal are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - WebAssembly Playground, Desktop Installers & crates.io
+
+### Added
+- **`ferroseal-wasm` (`wasm32-unknown-unknown`):** Pure-Rust WebAssembly bindings for client-side `.epkg` encryption, decryption, header inspection, integrity verification, Hybrid Post-Quantum (`X25519 + ML-KEM-768`) key generation, and Shamir M-of-N quorum recovery.
+- **Live Browser Playground:** Zero-backend client-side playground deployed via GitHub Pages at https://genie-usman.github.io/ferroseal/.
+- **Cross-Platform Desktop Installers:** Automated Tauri v2 installer builds in `.github/workflows/release.yml` for Windows (`.msi`, `.exe`), macOS (`.dmg`), and Linux (`.deb`, `.AppImage`) alongside Intel & Apple Silicon macOS, Linux, and Windows CLI archives + `SHA256SUMS.txt`.
+- **Feature-Gated `wasm32` Core:** `ferroseal-core`, `ferroseal-local-kms`, and `ferroseal-crypto-agility` now support `default-features = false` for `wasm32-unknown-unknown` with `getrandom/js`.
+- **Community & Benchmarks:** Added `CODE_OF_CONDUCT.md`, PR template, reproducible release-mode streaming throughput benchmarks, and `crates.io` publication (`cargo install ferroseal-cli`).
+
 ## [0.1.0] - Initial Open-Source Release
 
 ### Added

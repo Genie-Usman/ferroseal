@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-crypto-agility"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ferroseal-core",
  "ferroseal-local-kms",
@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ferroseal-core",
  "ferroseal-local-kms",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-fuse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroseal-core",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-kms-vault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ferroseal-core",
@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-local-kms"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "chrono",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-sfx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "colored",
  "ferroseal-core",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "ferroseal-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ferroseal-core",
  "ferroseal-crypto-agility",

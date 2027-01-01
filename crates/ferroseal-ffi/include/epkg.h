@@ -1,7 +1,7 @@
 /**
  * @file epkg.h
  * @brief FerroSeal (.epkg) Post-Quantum Streaming Encryption Engine C-ABI Header
- * @version 0.1.0
+ * @version 0.2.0
  */
 
 #ifndef EPKG_H
