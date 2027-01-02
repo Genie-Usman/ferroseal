@@ -251,8 +251,13 @@ impl AsyncDecryptor {
 
         // Reject trailing unauthenticated bytes appended after the authenticated FINAL frame
         let mut trailing = [0u8; 1];
-        if reader.read(&mut trailing).await? != 0 {
-            return Err(CoreError::AuthFailure);
+        loop {
+            match reader.read(&mut trailing).await {
+                Ok(0) => break,
+                Ok(_) => return Err(CoreError::AuthFailure),
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(CoreError::Io(e)),
+            }
         }
 
         writer.flush().await?;

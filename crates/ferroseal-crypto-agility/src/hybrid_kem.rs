@@ -56,7 +56,7 @@ fn validate_ml_kem_768_ek(ek_bytes: &[u8]) -> Result<()> {
         )));
     }
 
-    for chunk in ek_bytes[..ML_KEM_768_T_HAT_LEN].chunks_exact(3) {
+    for chunk in ek_bytes[..ML_KEM_768_T_HAT_LEN].as_chunks::<3>().0 {
         let c0 = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0F) << 8);
         let c1 = (u16::from(chunk[1]) >> 4) | (u16::from(chunk[2]) << 4);
         if c0 >= ML_KEM_MODULUS_Q || c1 >= ML_KEM_MODULUS_Q {
@@ -672,7 +672,10 @@ mod tests {
         // Find a 3-byte pair in t_hat whose first 12-bit coefficient c0 < 4096 - 3329 (= 767)
         // so that c0 + 3329 fits in 12 bits and aliases to c0 modulo 3329.
         let mut forged = false;
-        for chunk in aliased_bytes[32..32 + ML_KEM_768_T_HAT_LEN].chunks_exact_mut(3) {
+        for chunk in aliased_bytes[32..32 + ML_KEM_768_T_HAT_LEN]
+            .as_chunks_mut::<3>()
+            .0
+        {
             let c0 = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0F) << 8);
             if c0 < 4096 - ML_KEM_MODULUS_Q {
                 let bad_c0 = c0 + ML_KEM_MODULUS_Q;

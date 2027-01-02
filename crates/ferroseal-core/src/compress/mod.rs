@@ -133,7 +133,8 @@ impl ChunkDecompressor {
     #[cfg_attr(feature = "zstd-compress", allow(dead_code))]
     fn decompress_zstd_pure(data: &[u8], uncompressed_len: usize) -> Result<Vec<u8>> {
         use std::io::Read;
-        let decoder = ruzstd::StreamingDecoder::new(data).map_err(|_| CoreError::AuthFailure)?;
+        let decoder =
+            ruzstd::decoding::StreamingDecoder::new(data).map_err(|_| CoreError::AuthFailure)?;
         let limit = u64::try_from(uncompressed_len)
             .map_err(|_| CoreError::AuthFailure)?
             .saturating_add(1);

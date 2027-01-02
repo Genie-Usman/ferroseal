@@ -168,15 +168,12 @@ impl MockKeystoreProvider {
     }
 
     /// Get or create a key under `key_id`.
-    ///
-    /// # Panics
-    /// Panics if the internal mutex is poisoned.
     #[must_use]
     pub fn get_or_create(&self, key_id: &str) -> KeystoreProvider {
         let mut map = self
             .store
             .lock()
-            .expect("MockKeystoreProvider mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = map
             .entry(key_id.to_string())
             .or_insert_with(SecretKey::generate)

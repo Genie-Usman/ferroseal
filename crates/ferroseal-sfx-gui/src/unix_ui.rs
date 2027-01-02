@@ -72,6 +72,11 @@ fn extract_zeroized_stdout(mut stdout: Vec<u8>) -> Zeroizing<String> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_headless_error(stderr_text: &str) -> bool {
+    stderr_text.contains("-1713") || stderr_text.contains("No user interaction allowed")
+}
+
 fn prompt_native_passkey(prompt_text: &str, title_suffix: &str) -> Option<Zeroizing<String>> {
     #[cfg(target_os = "macos")]
     {
@@ -88,9 +93,7 @@ fn prompt_native_passkey(prompt_text: &str, title_suffix: &str) -> Option<Zeroiz
             // Over SSH or headless macOS sessions, osascript fails with error -1713
             // ("No user interaction allowed"); fall through to TTY rpassword prompt instead of Cancel.
             let stderr_text = String::from_utf8_lossy(&output.stderr);
-            let is_headless_err = stderr_text.contains("-1713")
-                || stderr_text.contains("No user interaction allowed");
-            if !is_headless_err {
+            if !is_macos_headless_error(&stderr_text) {
                 return None;
             }
         }
@@ -213,4 +216,32 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
 
     show_error_box("Access Denied: Maximum passkey attempts exceeded.");
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_zeroized_stdout_trims_newlines_and_handles_invalid_utf8() {
+        let s = extract_zeroized_stdout(b"my-passkey\r\n".to_vec());
+        assert_eq!(s.as_str(), "my-passkey");
+
+        let s2 = extract_zeroized_stdout(b"secret\n".to_vec());
+        assert_eq!(s2.as_str(), "secret");
+
+        let lossy = extract_zeroized_stdout(vec![b'a', 0xFF, b'b', b'\n']);
+        assert!(lossy.starts_with('a') && lossy.ends_with('b'));
+    }
+
+    #[test]
+    fn test_macos_headless_error_classification() {
+        assert!(is_macos_headless_error(
+            "execution error: No user interaction allowed. (-1713)"
+        ));
+        assert!(is_macos_headless_error("error -1713"));
+        assert!(!is_macos_headless_error(
+            "execution error: User canceled. (-128)"
+        ));
+    }
 }

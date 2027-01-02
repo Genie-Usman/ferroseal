@@ -164,6 +164,112 @@ func DecryptBuffer(containerData []byte, provider *KeyProvider) ([]byte, error) 
 	return C.GoBytes(unsafe.Pointer(outPtr), C.int(outLen)), nil
 }
 
+// GenerateKeyfileProvider creates a new 256-bit keyfile on disk and returns a KeyProvider.
+func GenerateKeyfileProvider(path string) (*KeyProvider, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+
+	var handle *C.EpkgKeyProvider
+	if code := C.epkg_keyfile_provider_generate(cPath, &handle); code != C.EPKG_OK {
+		return nil, getLastError()
+	}
+
+	p := &KeyProvider{handle: handle}
+	runtime.SetFinalizer(p, func(obj *KeyProvider) { obj.Close() })
+	return p, nil
+}
+
+// LoadKeyfileProvider loads an existing 256-bit keyfile from disk and returns a KeyProvider.
+func LoadKeyfileProvider(path string) (*KeyProvider, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+
+	var handle *C.EpkgKeyProvider
+	if code := C.epkg_keyfile_provider_load(cPath, &handle); code != C.EPKG_OK {
+		return nil, getLastError()
+	}
+
+	p := &KeyProvider{handle: handle}
+	runtime.SetFinalizer(p, func(obj *KeyProvider) { obj.Close() })
+	return p, nil
+}
+
+// EncryptFile encrypts inputPath to a .epkg container at outputPath.
+func EncryptFile(inputPath, outputPath string, provider *KeyProvider, cipher CipherSuite, chunkSize uint32) error {
+	if provider == nil || provider.handle == nil {
+		return errors.New("nil or closed KeyProvider")
+	}
+	if cipher != CipherAes256Gcm && cipher != CipherChaCha20Poly1305 {
+		return errors.New("invalid cipher suite")
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	cIn := C.CString(inputPath)
+	cOut := C.CString(outputPath)
+	defer C.free(unsafe.Pointer(cIn))
+	defer C.free(unsafe.Pointer(cOut))
+
+	code := C.epkg_encrypt_file(cIn, cOut, provider.handle, C.EpkgCipherSuite(cipher), C.uint32_t(chunkSize))
+	runtime.KeepAlive(provider)
+	if code != C.EPKG_OK {
+		return getLastError()
+	}
+	return nil
+}
+
+// DecryptFile decrypts a .epkg container at inputPath to outputPath.
+func DecryptFile(inputPath, outputPath string, provider *KeyProvider) error {
+	if provider == nil || provider.handle == nil {
+		return errors.New("nil or closed KeyProvider")
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	cIn := C.CString(inputPath)
+	cOut := C.CString(outputPath)
+	defer C.free(unsafe.Pointer(cIn))
+	defer C.free(unsafe.Pointer(cOut))
+
+	code := C.epkg_decrypt_file(cIn, cOut, provider.handle)
+	runtime.KeepAlive(provider)
+	if code != C.EPKG_OK {
+		return getLastError()
+	}
+	return nil
+}
+
+// RotateFile performs O(1) header-only KEK rotation from oldProvider to newProvider.
+func RotateFile(inputPath, outputPath string, oldProvider, newProvider *KeyProvider) error {
+	if oldProvider == nil || oldProvider.handle == nil || newProvider == nil || newProvider.handle == nil {
+		return errors.New("nil or closed KeyProvider")
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	cIn := C.CString(inputPath)
+	cOut := C.CString(outputPath)
+	defer C.free(unsafe.Pointer(cIn))
+	defer C.free(unsafe.Pointer(cOut))
+
+	code := C.epkg_rotate_file(cIn, cOut, oldProvider.handle, newProvider.handle)
+	runtime.KeepAlive(oldProvider)
+	runtime.KeepAlive(newProvider)
+	if code != C.EPKG_OK {
+		return getLastError()
+	}
+	return nil
+}
+
 func getLastError() error {
 	buf := make([]byte, 1024)
 	n := C.epkg_last_error_message((*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))

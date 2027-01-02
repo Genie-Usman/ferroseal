@@ -3,40 +3,60 @@ FerroSeal (.epkg) Python SDK: Offline-first post-quantum streaming file encrypti
 """
 
 import ctypes
+import ctypes.util
 import json
 import os
-import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 
-# Locate dynamic library
+EPKG_OK = 0
+EPKG_ERR_BUFFER_TOO_SMALL = -6
+
+
+# Locate dynamic library safely (never search untrusted current working directory)
 def _load_lib():
+    explicit = os.environ.get("FERROSEAL_FFI_LIB")
+    if explicit:
+        full_path = os.path.abspath(explicit)
+        if os.path.isfile(full_path):
+            return ctypes.CDLL(full_path)
+        raise FileNotFoundError(
+            f"FERROSEAL_FFI_LIB points to a missing file: {full_path}"
+        )
+
     dll_names = [
         "ferroseal_ffi.dll",
         "libferroseal_ffi.so",
         "libferroseal_ffi.dylib",
-        "epkg_ffi.dll",
-        "libepkg_ffi.so",
-        "libepkg_ffi.dylib",
     ]
     current_dir = os.path.abspath(os.path.dirname(__file__))
-    search_paths = [
-        current_dir,
-        os.path.abspath(os.path.join(os.getcwd(), "target", "debug")),
-        os.path.abspath(os.path.join(os.getcwd(), "target", "release")),
-    ]
+    search_paths = [current_dir]
+
+    # For in-tree source checkouts only: traverse upward relative to this module file
     p = current_dir
     for _ in range(6):
-        search_paths.append(os.path.join(p, "target", "debug"))
         search_paths.append(os.path.join(p, "target", "release"))
-        p = os.path.dirname(p)
+        search_paths.append(os.path.join(p, "target", "debug"))
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
 
     for path in search_paths:
         for name in dll_names:
             full_path = os.path.abspath(os.path.join(path, name))
-            if os.path.exists(full_path):
+            if os.path.isfile(full_path):
                 return ctypes.CDLL(full_path)
-    raise FileNotFoundError(f"Could not find epkg_ffi shared library in search paths: {search_paths}")
+
+    system_lib = ctypes.util.find_library("ferroseal_ffi")
+    if system_lib:
+        return ctypes.CDLL(system_lib)
+
+    raise FileNotFoundError(
+        "Could not find ferroseal_ffi shared library. Build with "
+        "`cargo build --release -p ferroseal-ffi` or set FERROSEAL_FFI_LIB. "
+        f"Searched: {search_paths}"
+    )
 
 
 _lib = _load_lib()
@@ -87,7 +107,7 @@ _lib.epkg_provider_free.argtypes = [ctypes.POINTER(EpkgKeyProvider)]
 _lib.epkg_provider_free.restype = None
 
 _lib.epkg_encrypt_buffer.argtypes = [
-    ctypes.c_char_p,
+    ctypes.c_void_p,
     ctypes.c_size_t,
     ctypes.POINTER(EpkgKeyProvider),
     ctypes.c_int32,
@@ -98,7 +118,7 @@ _lib.epkg_encrypt_buffer.argtypes = [
 _lib.epkg_encrypt_buffer.restype = ctypes.c_int32
 
 _lib.epkg_decrypt_buffer.argtypes = [
-    ctypes.c_char_p,
+    ctypes.c_void_p,
     ctypes.c_size_t,
     ctypes.POINTER(EpkgKeyProvider),
     ctypes.POINTER(ctypes.c_void_p),
@@ -139,7 +159,7 @@ _lib.epkg_package_open_file.argtypes = [
 _lib.epkg_package_open_file.restype = ctypes.c_int32
 
 _lib.epkg_package_open_buffer.argtypes = [
-    ctypes.c_char_p,
+    ctypes.c_void_p,
     ctypes.c_size_t,
     ctypes.POINTER(EpkgKeyProvider),
     ctypes.POINTER(ctypes.POINTER(EpkgPackageArchive)),
@@ -179,36 +199,82 @@ _lib.epkg_package_free.restype = None
 def _get_last_error() -> str:
     buf = ctypes.create_string_buffer(1024)
     _lib.epkg_last_error_message(buf, 1024)
-    return buf.value.decode("utf-8")
+    return buf.value.decode("utf-8", errors="replace")
+
+
+def _copy_and_free_buffer(
+    out_ptr: ctypes.c_void_p,
+    out_len: ctypes.c_size_t,
+    *,
+    zeroize: bool = False,
+) -> bytes:
+    """Copy a Rust-allocated FFI buffer using full size_t indexing, then zeroize/free."""
+    ptr_val = out_ptr.value
+    length = out_len.value
+    try:
+        if not ptr_val or length == 0:
+            return b""
+        dest = bytearray(length)
+        dest_view = (ctypes.c_ubyte * length).from_buffer(dest)
+        ctypes.memmove(ctypes.addressof(dest_view), ptr_val, length)
+        return bytes(dest)
+    finally:
+        if ptr_val and length > 0:
+            if zeroize:
+                _lib.epkg_zeroize_buffer(out_ptr, out_len)
+            _lib.epkg_free_buffer(out_ptr, out_len)
+
+
+def _bytes_ptr_and_len(data: bytes) -> Tuple[ctypes.c_void_p, int]:
+    """Return a valid C pointer and length for a bytes-like payload (including empty)."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError("data must be bytes-like")
+    raw = bytes(data) if not isinstance(data, bytes) else data
+    if len(raw) == 0:
+        return (ctypes.c_void_p(0), 0)
+    return (ctypes.cast(ctypes.c_char_p(raw), ctypes.c_void_p), len(raw))
 
 
 class KeyProvider:
     def __init__(self, handle):
         self._handle = handle
+        self._free_fn = _lib.epkg_provider_free
+
+    def _require_handle(self):
+        if not self._handle:
+            raise ValueError("KeyProvider handle has been closed")
+        return self._handle
 
     @classmethod
     def from_passphrase(
         cls, passphrase: str, memory_kib: int = 0, iterations: int = 0, parallelism: int = 0
     ) -> "KeyProvider":
+        if not isinstance(passphrase, str) or not passphrase:
+            raise ValueError("passphrase must be a non-empty string")
+        encoded = passphrase.encode("utf-8")
+        c_pass = ctypes.create_string_buffer(encoded)
         handle = ctypes.POINTER(EpkgKeyProvider)()
-        res = _lib.epkg_passphrase_provider_create(
-            passphrase.encode("utf-8"),
-            None,
-            None,
-            memory_kib,
-            iterations,
-            parallelism,
-            ctypes.byref(handle),
-        )
-        if res != 0:
-            raise RuntimeError(f"Failed to create passphrase provider: {_get_last_error()}")
-        return cls(handle)
+        try:
+            res = _lib.epkg_passphrase_provider_create(
+                c_pass,
+                None,
+                None,
+                memory_kib,
+                iterations,
+                parallelism,
+                ctypes.byref(handle),
+            )
+            if res != EPKG_OK:
+                raise RuntimeError(f"Failed to create passphrase provider: {_get_last_error()}")
+            return cls(handle)
+        finally:
+            _lib.epkg_zeroize_buffer(ctypes.byref(c_pass), len(c_pass))
 
     @classmethod
     def generate_keyfile(cls, path: str) -> "KeyProvider":
         handle = ctypes.POINTER(EpkgKeyProvider)()
         res = _lib.epkg_keyfile_provider_generate(path.encode("utf-8"), ctypes.byref(handle))
-        if res != 0:
+        if res != EPKG_OK:
             raise RuntimeError(f"Failed to generate keyfile: {_get_last_error()}")
         return cls(handle)
 
@@ -216,14 +282,26 @@ class KeyProvider:
     def load_keyfile(cls, path: str) -> "KeyProvider":
         handle = ctypes.POINTER(EpkgKeyProvider)()
         res = _lib.epkg_keyfile_provider_load(path.encode("utf-8"), ctypes.byref(handle))
-        if res != 0:
+        if res != EPKG_OK:
             raise RuntimeError(f"Failed to load keyfile: {_get_last_error()}")
         return cls(handle)
 
-    def __del__(self):
-        if hasattr(self, "_handle") and self._handle:
-            _lib.epkg_provider_free(self._handle)
+    def close(self) -> None:
+        handle = getattr(self, "_handle", None)
+        free_fn = getattr(self, "_free_fn", None)
+        if handle and free_fn:
+            free_fn(handle)
             self._handle = None
+
+    def __enter__(self) -> "KeyProvider":
+        self._require_handle()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self):
+        self.close()
 
 
 class PackageArchive:
@@ -233,31 +311,39 @@ class PackageArchive:
 
     def __init__(self, handle):
         self._handle = handle
+        self._free_fn = _lib.epkg_package_free
         self._manifest_cache: Optional[Dict[str, Any]] = None
         self._root_name: Optional[str] = None
+
+    def _require_handle(self):
+        if not self._handle:
+            raise ValueError("PackageArchive handle has been closed")
+        return self._handle
 
     @classmethod
     def open_file(cls, container_path: str, provider: KeyProvider) -> "PackageArchive":
         handle = ctypes.POINTER(EpkgPackageArchive)()
         res = _lib.epkg_package_open_file(
             container_path.encode("utf-8"),
-            provider._handle,
+            provider._require_handle(),
             ctypes.byref(handle),
         )
-        if res != 0:
+        if res != EPKG_OK:
             raise RuntimeError(f"Failed to open package archive '{container_path}': {_get_last_error()}")
         return cls(handle)
 
     @classmethod
     def open_buffer(cls, container_data: bytes, provider: KeyProvider) -> "PackageArchive":
+        raw = bytes(container_data)
+        ptr, length = _bytes_ptr_and_len(raw)
         handle = ctypes.POINTER(EpkgPackageArchive)()
         res = _lib.epkg_package_open_buffer(
-            container_data,
-            len(container_data),
-            provider._handle,
+            ptr,
+            length,
+            provider._require_handle(),
             ctypes.byref(handle),
         )
-        if res != 0:
+        if res != EPKG_OK:
             raise RuntimeError(f"Failed to open package archive from buffer: {_get_last_error()}")
         return cls(handle)
 
@@ -267,17 +353,14 @@ class PackageArchive:
             out_ptr = ctypes.c_void_p()
             out_len = ctypes.c_size_t()
             res = _lib.epkg_package_list_manifest(
-                self._handle,
+                self._require_handle(),
                 ctypes.byref(out_ptr),
                 ctypes.byref(out_len),
             )
-            if res != 0:
+            if res != EPKG_OK:
                 raise RuntimeError(f"Failed to read package manifest: {_get_last_error()}")
-            try:
-                json_bytes = ctypes.string_at(out_ptr, out_len.value)
-                self._manifest_cache = json.loads(json_bytes.decode("utf-8"))
-            finally:
-                _lib.epkg_free_buffer(out_ptr, out_len)
+            json_bytes = _copy_and_free_buffer(out_ptr, out_len, zeroize=False)
+            self._manifest_cache = json.loads(json_bytes.decode("utf-8"))
         return self._manifest_cache
 
     @property
@@ -293,17 +376,14 @@ class PackageArchive:
         out_ptr = ctypes.c_void_p()
         out_len = ctypes.c_size_t()
         res = _lib.epkg_package_read_entry(
-            self._handle,
+            self._require_handle(),
             relative_path.encode("utf-8"),
             ctypes.byref(out_ptr),
             ctypes.byref(out_len),
         )
-        if res != 0:
+        if res != EPKG_OK:
             raise KeyError(f"Failed to read entry '{relative_path}': {_get_last_error()}")
-        try:
-            return ctypes.string_at(out_ptr, out_len.value)
-        finally:
-            _lib.epkg_free_buffer(out_ptr, out_len)
+        return _copy_and_free_buffer(out_ptr, out_len, zeroize=True)
 
     def resolve_python_module(self, module_name: str) -> Optional[Tuple[Dict[str, Any], bool]]:
         rel_path = module_name.replace(".", "/")
@@ -312,100 +392,126 @@ class PackageArchive:
         # 1. Package: <module>/__init__.py
         init_path = f"{rel_path}/__init__.py"
         for e in entries:
-            if e["path"] == init_path:
+            if not e.get("is_dir", False) and e["path"] == init_path:
                 return (e, True)
 
         # 2. Module: <module>.py
         mod_path = f"{rel_path}.py"
         for e in entries:
-            if e["path"] == mod_path:
+            if not e.get("is_dir", False) and e["path"] == mod_path:
                 return (e, False)
 
-        # 3. Direct match
+        # 3. Direct non-directory file match only
         for e in entries:
-            if e["path"] == rel_path:
-                return (e, e.get("is_package", False))
+            if not e.get("is_dir", False) and e["path"] == rel_path:
+                return (e, bool(e.get("is_package", False)))
 
         return None
 
     def read_python_module(self, module_name: str) -> Tuple[str, bool, bytes]:
         is_pkg = ctypes.c_bool()
-        rel_path_buf = ctypes.create_string_buffer(512)
         out_ptr = ctypes.c_void_p()
         out_len = ctypes.c_size_t()
 
+        buf_size = 512
+        rel_path_buf = ctypes.create_string_buffer(buf_size)
         res = _lib.epkg_package_read_python_module(
-            self._handle,
+            self._require_handle(),
             module_name.encode("utf-8"),
             ctypes.byref(is_pkg),
             rel_path_buf,
-            512,
+            buf_size,
             ctypes.byref(out_ptr),
             ctypes.byref(out_len),
         )
-        if res != 0:
+        if res == EPKG_ERR_BUFFER_TOO_SMALL:
+            buf_size = 4096
+            rel_path_buf = ctypes.create_string_buffer(buf_size)
+            res = _lib.epkg_package_read_python_module(
+                self._require_handle(),
+                module_name.encode("utf-8"),
+                ctypes.byref(is_pkg),
+                rel_path_buf,
+                buf_size,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            )
+        if res != EPKG_OK:
             raise ImportError(f"Module '{module_name}' not found: {_get_last_error()}")
 
-        try:
-            rel_path = rel_path_buf.value.decode("utf-8")
-            data = ctypes.string_at(out_ptr, out_len.value)
-            return (rel_path, is_pkg.value, data)
-        finally:
-            _lib.epkg_free_buffer(out_ptr, out_len)
+        rel_path = rel_path_buf.value.decode("utf-8")
+        data = _copy_and_free_buffer(out_ptr, out_len, zeroize=True)
+        return (rel_path, is_pkg.value, data)
+
+    def close(self) -> None:
+        handle = getattr(self, "_handle", None)
+        free_fn = getattr(self, "_free_fn", None)
+        if handle and free_fn:
+            free_fn(handle)
+            self._handle = None
+
+    def __enter__(self) -> "PackageArchive":
+        self._require_handle()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def __del__(self):
-        if hasattr(self, "_handle") and self._handle:
-            _lib.epkg_package_free(self._handle)
-            self._handle = None
+        self.close()
 
 
 def encrypt_buffer(data: bytes, provider: KeyProvider, cipher: int = 1, chunk_size: int = 65536) -> bytes:
+    if cipher not in (1, 2):
+        raise ValueError(f"Invalid cipher suite: {cipher} (expected 1=AES-256-GCM or 2=ChaCha20-Poly1305)")
+    raw = bytes(data)
+    ptr, length = _bytes_ptr_and_len(raw)
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
     res = _lib.epkg_encrypt_buffer(
-        data,
-        len(data),
-        provider._handle,
+        ptr,
+        length,
+        provider._require_handle(),
         cipher,
         chunk_size,
         ctypes.byref(out_ptr),
         ctypes.byref(out_len),
     )
-    if res != 0:
+    if res != EPKG_OK:
         raise RuntimeError(f"Encryption failed: {_get_last_error()}")
-    try:
-        return ctypes.string_at(out_ptr, out_len.value)
-    finally:
-        _lib.epkg_free_buffer(out_ptr, out_len)
+    return _copy_and_free_buffer(out_ptr, out_len, zeroize=False)
 
 
 def decrypt_buffer(container_data: bytes, provider: KeyProvider) -> bytes:
+    raw = bytes(container_data)
+    if len(raw) == 0:
+        raise ValueError("container_data must not be empty")
+    ptr, length = _bytes_ptr_and_len(raw)
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
     res = _lib.epkg_decrypt_buffer(
-        container_data,
-        len(container_data),
-        provider._handle,
+        ptr,
+        length,
+        provider._require_handle(),
         ctypes.byref(out_ptr),
         ctypes.byref(out_len),
     )
-    if res != 0:
+    if res != EPKG_OK:
         raise RuntimeError(f"Decryption failed: {_get_last_error()}")
-    try:
-        return ctypes.string_at(out_ptr, out_len.value)
-    finally:
-        _lib.epkg_free_buffer(out_ptr, out_len)
+    return _copy_and_free_buffer(out_ptr, out_len, zeroize=True)
 
 
 def encrypt_file(input_path: str, output_path: str, provider: KeyProvider, cipher: int = 1, chunk_size: int = 65536) -> None:
+    if cipher not in (1, 2):
+        raise ValueError(f"Invalid cipher suite: {cipher} (expected 1=AES-256-GCM or 2=ChaCha20-Poly1305)")
     res = _lib.epkg_encrypt_file(
         input_path.encode("utf-8"),
         output_path.encode("utf-8"),
-        provider._handle,
+        provider._require_handle(),
         cipher,
         chunk_size,
     )
-    if res != 0:
+    if res != EPKG_OK:
         raise RuntimeError(f"File encryption failed: {_get_last_error()}")
 
 
@@ -413,9 +519,9 @@ def decrypt_file(input_path: str, output_path: str, provider: KeyProvider) -> No
     res = _lib.epkg_decrypt_file(
         input_path.encode("utf-8"),
         output_path.encode("utf-8"),
-        provider._handle,
+        provider._require_handle(),
     )
-    if res != 0:
+    if res != EPKG_OK:
         raise RuntimeError(f"File decryption failed: {_get_last_error()}")
 
 
@@ -423,10 +529,10 @@ def rotate_file(input_path: str, output_path: str, old_provider: KeyProvider, ne
     res = _lib.epkg_rotate_file(
         input_path.encode("utf-8"),
         output_path.encode("utf-8"),
-        old_provider._handle,
-        new_provider._handle,
+        old_provider._require_handle(),
+        new_provider._require_handle(),
     )
-    if res != 0:
+    if res != EPKG_OK:
         raise RuntimeError(f"Key rotation failed: {_get_last_error()}")
 
 
@@ -444,15 +550,23 @@ def mount(
     Mount an encrypted .epkg package archive in-memory and register it into `sys.meta_path`.
     Allows standard `import <package>` to transparently execute encrypted code from RAM.
     """
+    owned_provider = False
     if provider is None:
         if passphrase is not None:
             provider = KeyProvider.from_passphrase(passphrase)
+            owned_provider = True
         elif keyfile is not None:
             provider = KeyProvider.load_keyfile(keyfile)
+            owned_provider = True
         else:
             raise ValueError("Either provider, passphrase, or keyfile must be specified to mount .epkg package")
 
-    archive = PackageArchive.open_file(container_path, provider)
+    try:
+        archive = PackageArchive.open_file(container_path, provider)
+    finally:
+        if owned_provider:
+            provider.close()
+
     finder = get_finder()
     finder.register_archive(archive)
     return archive

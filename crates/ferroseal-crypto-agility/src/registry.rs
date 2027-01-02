@@ -52,9 +52,19 @@ impl AlgorithmRegistry {
             return Err(CoreError::InvalidChunkSize(profile.chunk_size));
         }
 
-        if profile.min_kdf_memory_kib < 1024 {
+        if profile.min_kdf_memory_kib < 16 * 1024 {
             return Err(CoreError::CryptoError(
-                "KDF memory cost cannot be less than 1024 KiB".into(),
+                "KDF memory cost cannot be less than 16384 KiB (16 MiB)".into(),
+            ));
+        }
+        if profile.min_kdf_iterations < 1 {
+            return Err(CoreError::CryptoError(
+                "KDF iterations must be at least 1".into(),
+            ));
+        }
+        if profile.min_kdf_parallelism < 1 {
+            return Err(CoreError::CryptoError(
+                "KDF parallelism must be at least 1".into(),
             ));
         }
 
@@ -92,5 +102,17 @@ mod tests {
         let mut invalid_profile = CryptoProfile::hybrid_post_quantum();
         invalid_profile.kem_algorithm = Some("nonexistent-kem".into());
         assert!(registry.validate_profile(&invalid_profile).is_err());
+
+        let mut weak_mem = CryptoProfile::standard();
+        weak_mem.min_kdf_memory_kib = 1024;
+        assert!(registry.validate_profile(&weak_mem).is_err());
+
+        let mut zero_iter = CryptoProfile::standard();
+        zero_iter.min_kdf_iterations = 0;
+        assert!(registry.validate_profile(&zero_iter).is_err());
+
+        let mut zero_par = CryptoProfile::standard();
+        zero_par.min_kdf_parallelism = 0;
+        assert!(registry.validate_profile(&zero_par).is_err());
     }
 }

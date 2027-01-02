@@ -619,21 +619,21 @@ pub unsafe extern "C" fn epkg_decrypt_file(
     })
 }
 
-fn resolve_ffi_old_passphrase_provider(
-    in_str: &str,
+fn resolve_ffi_old_passphrase_provider_from_file(
+    in_file: &mut File,
     pass: &str,
 ) -> std::result::Result<PassphraseProvider, (EpkgErrorCode, String)> {
-    let peek_file = File::open(in_str).map_err(|e| {
-        (
-            EpkgErrorCode::ErrIo,
-            format!("Failed to open container file: {e}"),
-        )
-    })?;
-    let mut peek_reader = BufReader::new(peek_file);
+    let mut peek_reader = BufReader::new(&*in_file);
     let header = ContainerHeader::read_from(&mut peek_reader, None).map_err(|e| {
         (
             EpkgErrorCode::ErrInvalidParam,
             format!("Failed to parse container header: {e}"),
+        )
+    })?;
+    in_file.seek(SeekFrom::Start(0)).map_err(|e| {
+        (
+            EpkgErrorCode::ErrIo,
+            format!("Failed to rewind container file: {e}"),
         )
     })?;
     let salt = if !header.wrapped_dek.is_empty() {
@@ -708,11 +708,19 @@ pub unsafe extern "C" fn epkg_rotate_file(
             }
         };
 
-        // Peek header first so passphrase providers created with `salt_ptr = NULL`
-        // can derive the exact KEK from the existing container's `kdf_salt` and KDF params.
+        let mut in_file = match File::open(in_str) {
+            Ok(f) => f,
+            Err(e) => {
+                set_last_error(format!("Failed to open container file: {e}"));
+                return EpkgErrorCode::ErrIo;
+            }
+        };
+
+        // Peek header on the single opened handle (no reopen TOCTOU) so passphrase providers
+        // created with `salt_ptr = NULL` derive the exact KEK from the existing container's KDF.
         let dynamic_old_provider: Option<PassphraseProvider> =
             if let Some(ref pass) = (*old_provider).passphrase {
-                match resolve_ffi_old_passphrase_provider(in_str, pass) {
+                match resolve_ffi_old_passphrase_provider_from_file(&mut in_file, pass) {
                     Ok(p) => Some(p),
                     Err((code, msg)) => {
                         set_last_error(msg);
@@ -724,13 +732,6 @@ pub unsafe extern "C" fn epkg_rotate_file(
             };
 
         let rot_res = {
-            let in_file = match File::open(in_str) {
-                Ok(f) => f,
-                Err(e) => {
-                    set_last_error(format!("Failed to open container file: {e}"));
-                    return EpkgErrorCode::ErrIo;
-                }
-            };
             let mut reader = BufReader::new(in_file);
             let mut writer = BufWriter::new(temp_file.as_file_mut());
             let old_kms: &dyn ferroseal_local_kms::KmsProvider = match dynamic_old_provider.as_ref()
@@ -1171,5 +1172,106 @@ mod tests {
 
         // SAFETY: Valid provider handle.
         unsafe { epkg_provider_free(provider) };
+    }
+
+    #[test]
+    fn test_last_error_message_sanitizes_interior_nul_and_utf8_boundaries() {
+        set_last_error("err\0🚀tail");
+
+        // Buffer of 6 bytes (5 content bytes + NUL): "err " is 4 bytes, '🚀' is 4 bytes -> must stop at 4
+        let mut small = [0x7Fi8; 6];
+        // SAFETY: Valid writable 6-byte buffer.
+        let written = unsafe { epkg_last_error_message(small.as_mut_ptr(), small.len()) };
+        assert_eq!(written, 4);
+        assert_eq!(small[4], 0);
+        // SAFETY: NUL-terminated at index 4 above.
+        let text = unsafe { CStr::from_ptr(small.as_ptr()) }.to_str().unwrap();
+        assert_eq!(text, "err ");
+
+        // Full buffer copies everything with interior NUL replaced by space
+        let mut full = [0i8; 64];
+        // SAFETY: Valid writable 64-byte buffer.
+        let written_full = unsafe { epkg_last_error_message(full.as_mut_ptr(), full.len()) };
+        assert!(written_full > 4);
+        // SAFETY: NUL-terminated by epkg_last_error_message.
+        let full_text = unsafe { CStr::from_ptr(full.as_ptr()) }.to_str().unwrap();
+        assert_eq!(full_text, "err 🚀tail");
+    }
+
+    #[test]
+    fn test_package_read_python_module_rejects_small_rel_path_buffer() {
+        let mut builder = ferroseal_core::PackageBuilder::new("demo_pkg");
+        builder.add_file("demo_pkg/__init__.py", b"VALUE = 1\n".to_vec());
+        let pkg_bytes = builder.finish().unwrap();
+
+        let pass = CString::new("pkg-pass-1234").unwrap();
+        let mut provider: *mut EpkgKeyProvider = std::ptr::null_mut();
+        assert_eq!(
+            // SAFETY: Valid C string and out pointer.
+            unsafe {
+                epkg_passphrase_provider_create(
+                    pass.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    1024,
+                    1,
+                    1,
+                    &raw mut provider,
+                )
+            },
+            EpkgErrorCode::Ok
+        );
+
+        let mut enc_ptr: *mut u8 = std::ptr::null_mut();
+        let mut enc_len: usize = 0;
+        assert_eq!(
+            // SAFETY: Valid input slice, provider, and output pointers.
+            unsafe {
+                epkg_encrypt_buffer(
+                    pkg_bytes.as_ptr(),
+                    pkg_bytes.len(),
+                    provider,
+                    EpkgCipherSuite::Aes256Gcm as i32,
+                    0,
+                    &raw mut enc_ptr,
+                    &raw mut enc_len,
+                )
+            },
+            EpkgErrorCode::Ok
+        );
+
+        let mut archive: *mut EpkgPackageArchive = std::ptr::null_mut();
+        assert_eq!(
+            // SAFETY: Valid container buffer and provider handle.
+            unsafe { epkg_package_open_buffer(enc_ptr, enc_len, provider, &raw mut archive) },
+            EpkgErrorCode::Ok
+        );
+
+        let mod_name = CString::new("demo_pkg").unwrap();
+        let mut is_pkg = false;
+        let mut tiny_buf = [0i8; 4];
+        let mut mod_ptr: *mut u8 = std::ptr::null_mut();
+        let mut mod_len: usize = 0;
+        // SAFETY: Valid archive, module name, and output pointers.
+        let rc = unsafe {
+            epkg_package_read_python_module(
+                archive,
+                mod_name.as_ptr(),
+                &raw mut is_pkg,
+                tiny_buf.as_mut_ptr(),
+                tiny_buf.len(),
+                &raw mut mod_ptr,
+                &raw mut mod_len,
+            )
+        };
+        assert_eq!(rc, EpkgErrorCode::ErrBufferTooSmall);
+        assert!(mod_ptr.is_null());
+
+        // SAFETY: Valid handles allocated above.
+        unsafe {
+            epkg_package_free(archive);
+            epkg_free_buffer(enc_ptr, enc_len);
+            epkg_provider_free(provider);
+        }
     }
 }

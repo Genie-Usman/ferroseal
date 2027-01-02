@@ -119,3 +119,129 @@ fn test_sfx_trailer_filename_masking_roundtrip() {
     let recovered = ferroseal_core::format::unmask_sfx_filename(&masked, &salt);
     assert_eq!(recovered, original_name);
 }
+
+#[test]
+fn test_cli_pack_end_to_end_output_flag_positional_and_same_file_guard() {
+    use assert_cmd::Command;
+    use ferroseal_core::format::find_sfx_trailer;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let mock_stub = dir.path().join("mock_stub.exe");
+    let payload_file = dir.path().join("hello_app.exe");
+    let out_flag_sfx = dir.path().join("packed_via_flag.exe");
+    let out_pos_sfx = dir.path().join("packed_via_pos.exe");
+
+    let stub_bytes = vec![0x90u8; 2048];
+    let payload_bytes = b"Simulated executable payload bytes for FerroSeal CLI pack E2E test!";
+    std::fs::write(&mock_stub, &stub_bytes).unwrap();
+    std::fs::write(&payload_file, payload_bytes).unwrap();
+
+    // 1. Pack using `--output` (matches README.md hero command — C5)
+    let json_out = Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args([
+            "pack",
+            payload_file.to_str().unwrap(),
+            "--stub",
+            mock_stub.to_str().unwrap(),
+            "--output",
+            out_flag_sfx.to_str().unwrap(),
+            "--passphrase",
+            "CliPackPass2026!",
+            "--kdf-memory-kib",
+            "1024",
+            "--kdf-iterations",
+            "1",
+            "--kdf-parallelism",
+            "1",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(parsed["status"], "success");
+    assert!(out_flag_sfx.exists());
+
+    // 2. Pack using positional output argument
+    Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args([
+            "pack",
+            payload_file.to_str().unwrap(),
+            out_pos_sfx.to_str().unwrap(),
+            "--stub",
+            mock_stub.to_str().unwrap(),
+            "--passphrase",
+            "CliPackPass2026!",
+            "--kdf-memory-kib",
+            "1024",
+            "--kdf-iterations",
+            "1",
+            "--kdf-parallelism",
+            "1",
+        ])
+        .assert()
+        .success();
+    assert!(out_pos_sfx.exists());
+
+    // 3. Verify embedded SFX trailer and decrypt payload back from packed binary
+    for sfx_path in [&out_flag_sfx, &out_pos_sfx] {
+        let mut f = File::open(sfx_path).unwrap();
+        let file_len = f.metadata().unwrap().len();
+        let (_trailer_off, trailer) = find_sfx_trailer(&mut f, file_len).unwrap();
+        let payload_offset = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
+        let payload_len = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
+        assert_eq!(payload_offset, stub_bytes.len() as u64);
+
+        f.seek(SeekFrom::Start(payload_offset)).unwrap();
+        let mut container = vec![0u8; usize::try_from(payload_len).unwrap()];
+        f.read_exact(&mut container).unwrap();
+
+        let header = ContainerHeader::read_from(&mut Cursor::new(&container), None).unwrap();
+        assert_eq!(
+            header
+                .custom_metadata
+                .get("sfx_filename")
+                .map(String::as_str),
+            Some("hello_app.exe")
+        );
+        let dek = ferroseal_local_kms::MultiRecipientEnvelope::unwrap_from_header(
+            &header,
+            Some("CliPackPass2026!"),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut recovered = Vec::new();
+        SyncDecryptor::decrypt(&mut Cursor::new(&container), &mut recovered, &dek).unwrap();
+        assert_eq!(recovered, payload_bytes);
+    }
+
+    // 4. Reject destructive `input == output` without truncating original payload
+    Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args([
+            "pack",
+            payload_file.to_str().unwrap(),
+            "--stub",
+            mock_stub.to_str().unwrap(),
+            "--output",
+            payload_file.to_str().unwrap(),
+            "--passphrase",
+            "CliPackPass2026!",
+            "--kdf-memory-kib",
+            "1024",
+            "--kdf-iterations",
+            "1",
+            "--kdf-parallelism",
+            "1",
+        ])
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read(&payload_file).unwrap(), payload_bytes);
+}

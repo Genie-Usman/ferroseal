@@ -95,6 +95,21 @@ impl AuditEvent {
     /// Format the audit record according to the `ArcSight` Common Event Format (CEF).
     #[must_use]
     pub fn to_cef(&self) -> String {
+        fn sanitize_cef_ext(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '=' => out.push_str("\\="),
+                    '|' => out.push_str("\\|"),
+                    '\r' | '\n' | '\0' => out.push(' '),
+                    c if c.is_control() => out.push(' '),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+
         let severity = match self.status {
             AuditStatus::Success => 3,
             AuditStatus::Denied => 7,
@@ -104,16 +119,48 @@ impl AuditEvent {
         format!(
             "CEF:0|FerroSeal|ferroseal|{}|{:?}|Key Operation {:?}|{}|suser={} spid={} cs1Label=KeyID cs1={} cs2Label=EntryHash cs2={} cs3Label=PrevHash cs3={} msg={}",
             env!("CARGO_PKG_VERSION"),
-            self.action, self.status, severity, self.user, self.process_id, self.key_id, self.entry_hash, self.previous_hash, self.timestamp
+            self.action,
+            self.status,
+            severity,
+            sanitize_cef_ext(&self.user),
+            self.process_id,
+            sanitize_cef_ext(&self.key_id),
+            sanitize_cef_ext(&self.entry_hash),
+            sanitize_cef_ext(&self.previous_hash),
+            sanitize_cef_ext(&self.timestamp)
         )
     }
 
     /// Format the audit record according to RFC 5424 Syslog standard.
     #[must_use]
     pub fn to_syslog(&self) -> String {
+        fn sanitize_sd_param(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    ']' => out.push_str("\\]"),
+                    '\r' | '\n' | '\0' => out.push(' '),
+                    c if c.is_control() => out.push(' '),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+
+        let ts = sanitize_sd_param(&self.timestamp).replace(' ', "_");
         format!(
             "<134>1 {} localhost ferroseal {} ID{} [audit@ferroseal user=\"{}\" key=\"{}\" action=\"{:?}\" status=\"{:?}\" hash=\"{}\" prev=\"{}\"] Cryptographic audit event",
-            self.timestamp, self.process_id, self.sequence, self.user, self.key_id, self.action, self.status, self.entry_hash, self.previous_hash
+            ts,
+            self.process_id,
+            self.sequence,
+            sanitize_sd_param(&self.user),
+            sanitize_sd_param(&self.key_id),
+            self.action,
+            self.status,
+            sanitize_sd_param(&self.entry_hash),
+            sanitize_sd_param(&self.previous_hash)
         )
     }
 }
@@ -134,9 +181,6 @@ impl AuditLogger {
     }
 
     /// Record a key access event and append it to the tamper-evident chain.
-    ///
-    /// # Panics
-    /// Panics if the internal mutex is poisoned.
     #[allow(clippy::must_use_candidate)]
     pub fn record(
         &self,
@@ -146,7 +190,10 @@ impl AuditLogger {
         action: AuditAction,
         status: AuditStatus,
     ) -> AuditEvent {
-        let mut events = self.events.lock().expect("AuditLogger mutex poisoned");
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sequence = events.len() as u64;
         let timestamp = Utc::now().to_rfc3339();
 
@@ -182,26 +229,24 @@ impl AuditLogger {
     }
 
     /// Retrieve all recorded audit events.
-    ///
-    /// # Panics
-    /// Panics if the internal mutex is poisoned.
     #[must_use]
     pub fn entries(&self) -> Vec<AuditEvent> {
         self.events
             .lock()
-            .expect("AuditLogger mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     /// Verify the complete cryptographic integrity of the audit hash chain.
     ///
     /// # Errors
-    /// Returns `CoreError::AuthFailure` if any record has been modified, removed, or inserted.
-    ///
-    /// # Panics
-    /// Panics if the internal mutex is poisoned.
+    /// Returns `CoreError::AuthFailure` if any record has been modified, removed, or inserted,
+    /// or `CoreError::CryptoError` if the internal audit log lock is poisoned.
     pub fn verify_integrity(&self) -> Result<()> {
-        let events = self.events.lock().expect("AuditLogger mutex poisoned");
+        let events = self
+            .events
+            .lock()
+            .map_err(|_| CoreError::CryptoError("AuditLogger mutex poisoned".into()))?;
         let mut expected_prev_hash = "GENESIS_ROOT".to_string();
 
         for (idx, event) in events.iter().enumerate() {
@@ -293,5 +338,27 @@ mod tests {
         }
 
         assert!(logger.verify_integrity().is_err());
+    }
+
+    #[test]
+    fn test_audit_cef_and_syslog_neutralize_log_injection() {
+        let logger = AuditLogger::new();
+        let ev = logger.record(
+            "alice\r\nforged|field=1\" ]",
+            42,
+            "key=evil\n|\" ]",
+            AuditAction::KeyUnwrap,
+            AuditStatus::Denied,
+        );
+
+        let cef = ev.to_cef();
+        assert!(!cef.contains('\r') && !cef.contains('\n'));
+        assert!(cef.contains(r"suser=alice  forged\|field\=1"));
+        assert!(cef.contains(r"cs1=key\=evil \|"));
+
+        let syslog = ev.to_syslog();
+        assert!(!syslog.contains('\r') && !syslog.contains('\n'));
+        assert!(syslog.contains(r#"user="alice  forged|field=1\" \]""#));
+        assert!(syslog.contains(r#"key="key=evil |\" \]""#));
     }
 }

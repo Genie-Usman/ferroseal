@@ -680,4 +680,53 @@ mod tests {
             decrypt_bytes_with_shares_core(&container, None, None, Some(&armored)).unwrap();
         assert_eq!(opened, payload);
     }
+
+    #[test]
+    fn test_wasm_decrypts_native_golden_zstd_and_quorum_vectors() {
+        let vectors_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("vectors");
+        let manifest_raw = std::fs::read_to_string(vectors_dir.join("manifest.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+        let vectors = manifest["vectors"].as_array().unwrap();
+
+        // 1. Native Zstd + ChaCha20-Poly1305 golden container -> decrypted & verified in WASM
+        let zstd_vec = vectors
+            .iter()
+            .find(|v| v["name"] == "v3_chacha20poly1305_zstd")
+            .unwrap();
+        let zstd_bytes =
+            std::fs::read(vectors_dir.join(zstd_vec["file"].as_str().unwrap())).unwrap();
+        let zstd_pass = zstd_vec["passphrase"].as_str().unwrap();
+        let zstd_plain = decrypt_bytes_core(&zstd_bytes, Some(zstd_pass), None).unwrap();
+        assert_eq!(
+            zstd_plain.len(),
+            usize::try_from(zstd_vec["plaintext_len"].as_u64().unwrap()).unwrap()
+        );
+        let zstd_verify: serde_json::Value =
+            serde_json::from_str(&verify_bytes_core(&zstd_bytes, Some(zstd_pass), None).unwrap())
+                .unwrap();
+        assert_eq!(zstd_verify["valid"], true);
+
+        // 2. Native Shamir 2-of-3 Quorum golden container -> unlocked in WASM with shares
+        let q_vec = vectors
+            .iter()
+            .find(|v| v["name"] == "v3_quorum_2of3")
+            .unwrap();
+        let q_bytes = std::fs::read(vectors_dir.join(q_vec["file"].as_str().unwrap())).unwrap();
+        let shares: Vec<String> = q_vec["quorum_shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(2)
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect();
+        let q_plain = decrypt_bytes_with_shares_core(&q_bytes, None, None, Some(&shares)).unwrap();
+        assert_eq!(
+            q_plain.len(),
+            usize::try_from(q_vec["plaintext_len"].as_u64().unwrap()).unwrap()
+        );
+    }
 }

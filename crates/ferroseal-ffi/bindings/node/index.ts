@@ -1,10 +1,12 @@
 /**
- * FerroSeal (.epkg) TypeScript / Node.js SDK
- * Offline-first post-quantum streaming file encryption and in-memory package importer.
+ * FerroSeal (.epkg) TypeScript / Node.js C-ABI Types & Experimental Helpers.
+ *
+ * NOTE: Native Node-API (N-API) C-ABI bindings are not yet wired into this module.
+ * For production JavaScript/TypeScript encryption in browsers or Node.js today,
+ * use the `ferroseal-wasm` WebAssembly package (`crates/ferroseal-wasm`).
  */
 
 import * as vm from 'vm';
-import * as path from 'path';
 
 export enum EpkgCipherSuite {
   Aes256Gcm = 1,
@@ -22,7 +24,8 @@ export enum EpkgErrorCode {
 }
 
 /**
- * Memory zeroization helper ensuring sensitive buffers are wiped from V8 memory.
+ * Best-effort buffer zeroization helper for mutable Node.js `Buffer` / `Uint8Array` views.
+ * Note: JavaScript `string` values in V8 are immutable and cannot be deterministically wiped.
  */
 export function zeroizeBuffer(buf: Buffer | Uint8Array): void {
   buf.fill(0);
@@ -51,36 +54,36 @@ export interface PackageManifest {
 }
 
 /**
- * In-memory module runner for decrypted JavaScript / WebAssembly payloads.
+ * Experimental helper for evaluating already-trusted decrypted JavaScript payloads
+ * inside a Node.js `vm` context.
+ *
+ * SECURITY WARNING: Node.js `node:vm` is NOT a security sandbox and must NEVER be
+ * used to execute untrusted code. Host capabilities (`require`, `process`) are not
+ * exposed by default; pass only the minimal explicit globals you intend to share.
  */
 export class InMemoryModuleRunner {
-  /**
-   * Execute a decrypted JavaScript source string in an isolated VM context.
-   * Zeroizes the source buffer immediately after compilation.
-   */
-  public static runInContext(
+  public static runTrustedInContext(
     codeBuffer: Buffer,
     filename: string,
-    sandboxContext: Record<string, any> = {}
-  ): any {
-    const script = new vm.Script(codeBuffer.toString('utf-8'), {
-      filename: `<epkg:${filename}>`,
-    });
-
-    // Zeroize sensitive plaintext buffer immediately
+    contextGlobals: Record<string, unknown> = {}
+  ): unknown {
+    let source = codeBuffer.toString('utf-8');
+    // Best-effort wipe of the raw caller buffer; note V8's temporary `source` string is immutable.
     zeroizeBuffer(codeBuffer);
 
+    const script = new vm.Script(source, {
+      filename: `<epkg:${filename}>`,
+    });
+    source = '';
+
+    const moduleObj: { exports: unknown } = { exports: {} };
     const context = vm.createContext({
-      require,
-      module: { exports: {} },
-      exports: {},
-      console,
-      process,
-      Buffer,
-      ...sandboxContext,
+      module: moduleObj,
+      exports: moduleObj.exports,
+      ...contextGlobals,
     });
 
     script.runInContext(context);
-    return context.module.exports || context.exports;
+    return moduleObj.exports;
   }
 }

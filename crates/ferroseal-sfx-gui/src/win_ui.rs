@@ -347,7 +347,15 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
     let load_embedded_icon = |sz: i32| -> HICON {
         // SAFETY: `hinstance` is our valid module handle.
         let from_res = unsafe {
-            let mut h = LoadImageW(hinstance, 1usize as *const u16, IMAGE_ICON, sz, sz, 0) as HICON;
+            // Win32 MAKEINTRESOURCEW(1): integer resource ID 1 encoded in the low 16 bits
+            let mut h = LoadImageW(
+                hinstance,
+                std::ptr::without_provenance::<u16>(1),
+                IMAGE_ICON,
+                sz,
+                sz,
+                0,
+            ) as HICON;
             if h.is_null() {
                 let name = to_wide("1");
                 h = LoadImageW(hinstance, name.as_ptr(), IMAGE_ICON, sz, sz, 0) as HICON;

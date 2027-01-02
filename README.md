@@ -13,7 +13,7 @@
 [![CI](https://github.com/Genie-Usman/ferroseal/actions/workflows/ci.yml/badge.svg)](https://github.com/Genie-Usman/ferroseal/actions/workflows/ci.yml)
 [![Post-Quantum](https://img.shields.io/badge/KEM-X25519%20%2B%20ML--KEM--768-10b981.svg)](docs/SPEC.md)
 [![WebAssembly](https://img.shields.io/badge/WASM-Browser%20Playground-654ff0.svg)](https://genie-usman.github.io/ferroseal/)
-[![Memory Safe](https://img.shields.io/badge/Pure%20Crypto-forbid(unsafe__code)-brightgreen.svg)](SECURITY.md)
+[![Memory Safe](https://img.shields.io/badge/Crypto%20Modules-forbid(unsafe__code)-brightgreen.svg)](SECURITY.md)
 
 **[Download Installers & Binaries](https://github.com/Genie-Usman/ferroseal/releases) • [Try Browser WASM Playground](https://genie-usman.github.io/ferroseal/) • [Container Spec](docs/SPEC.md) • [Security Policy](SECURITY.md)**
 
@@ -44,14 +44,16 @@ It bridges the gap between simple single-file encryptors (like `age`) and legacy
 
 ## Comparison
 
-| Capability | `age` / `rage` | `GPG` | `7z` / `OpenSSL` | **FerroSeal** |
+| Capability | `age` / `rage` | `GPG` (2.5+) | `7z` / `OpenSSL` | **FerroSeal** |
 | :--- | :---: | :---: | :---: | :---: |
 | Streaming chunk AEAD (truncation & reorder resistant) | Yes | Partial | Manual / No | **Yes** |
-| Built-in Hybrid Post-Quantum (`X25519 + ML-KEM-768`) | Plugin | No | No | **Yes** |
+| Built-in Hybrid Post-Quantum (`X25519 + ML-KEM-768`) | Yes (`v1.3+` / `v0.13+`) | Yes (`2.5+` / Sequoia) | No | **Yes** |
+| Built-in streaming `Zstd` compression (incl. WASM) | No | Yes | Archive / Manual | **Yes** |
 | Header-only key rotation (no payload re-encrypt) | No | No | No | **Yes** |
 | Zero-disk-write integrity verification (`verify`) | No | Partial | No | **Yes** |
 | Built-in M-of-N Shamir quorum recovery | No | No | No | **Yes** |
-| Multi-file encrypted archive + C-ABI library | No | No | Archive only | **Yes** |
+| Standalone native SFX executables (`pack --gui`) | No | No | Win32 SFX only | **Yes** |
+| Multi-file encrypted archive + C/Python/Go FFI | No | No | Archive only | **Yes** |
 | Offline Desktop GUI + Browser WASM Playground | No | Third-party | Basic | **Yes** |
 
 ---
@@ -76,7 +78,7 @@ cargo install ferroseal-cli
 Download ready-to-run Desktop installers (`.msi`, `.exe`, `.dmg`, `.deb`, `.AppImage`), CLI archives, and `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/Genie-Usman/ferroseal/releases)** — or try FerroSeal with zero install in the **[WebAssembly Browser Playground](https://genie-usman.github.io/ferroseal/)**.  
 *(Validated Windows Winget manifests for `GenieUsman.FerroSeal` and `GenieUsman.FerroSeal.CLI` are included under [`packaging/winget/`](packaging/winget/).)*
 
-### Build from Source (Rust 1.83+)
+### Build from Source (Rust 1.88+ for CLI/core; latest stable for Desktop)
 ```bash
 git clone https://github.com/Genie-Usman/ferroseal.git
 cd ferroseal
@@ -112,7 +114,27 @@ ferroseal pack app.exe --gui --output app_protected.exe
 ferroseal decrypt backup.tar.epkg --output backup.tar
 ```
 
-> Looking to embed FerroSeal as a Rust library? See [`crates/ferroseal-core/examples/basic_stream.rs`](crates/ferroseal-core/examples/basic_stream.rs).
+### Rust Library Quickstart
+
+```rust
+use ferroseal_core::{
+    CipherSuite, ContainerHeader, SecretKey, SyncDecryptor, SyncEncryptor, DEFAULT_CHUNK_SIZE,
+};
+use std::io::Cursor;
+
+let dek = SecretKey::generate();
+let mut header = ContainerHeader::new(
+    CipherSuite::Aes256Gcm, DEFAULT_CHUNK_SIZE, Vec::new(), [0u8; 16], 64 * 1024, 3, 4,
+);
+let mut sealed = Vec::new();
+SyncEncryptor::encrypt(&mut Cursor::new(b"secret payload"), &mut sealed, &dek, &mut header)?;
+
+let mut plain = Vec::new();
+SyncDecryptor::decrypt(&mut Cursor::new(&sealed), &mut plain, &dek)?;
+assert_eq!(plain, b"secret payload");
+```
+
+> Full runnable example: [`crates/ferroseal-core/examples/basic_stream.rs`](crates/ferroseal-core/examples/basic_stream.rs).
 
 ---
 
@@ -137,9 +159,9 @@ Package any application into a standalone `.exe` / binary with a **~1.26 MB** pu
 
 | Crate | Stability | Unsafe Code | Description |
 | :--- | :---: | :---: | :--- |
-| [`ferroseal-core`](crates/ferroseal-core) | **Core** | `memory/{locked,secret}.rs` (`mlock`/`VirtualLock`) | Streaming AEAD engine (sync/async/parallel), `.epkg` wire format, Zstd, package archives, KAT self-tests, Criterion benches, fuzz targets |
+| [`ferroseal-core`](crates/ferroseal-core) | **Core** | `memory/locked.rs` only (`#[forbid(unsafe_code)]` on crypto/format/stream/compress/package) | Streaming AEAD engine (sync/async/parallel), `.epkg` wire format, Zstd (native + pure-Rust), package archives, KAT self-tests, Criterion benches, fuzz targets |
 | [`ferroseal-crypto-agility`](crates/ferroseal-crypto-agility) | **Core** | `#![forbid(unsafe_code)]` | Hybrid `X25519 + ML-KEM-768` post-quantum KEM, algorithm registry, security profiles |
-| [`ferroseal-local-kms`](crates/ferroseal-local-kms) | **Core** | `policy.rs` (`libc::getuid` on Unix) | Argon2id passphrase KDF, keyfiles, OS keyring, Shamir quorum, multi-recipient envelopes, header rotation |
+| [`ferroseal-local-kms`](crates/ferroseal-local-kms) | **Core** | `policy.rs` (`getpwuid_r`/`GetUserNameW`) | Argon2id passphrase KDF, keyfiles, OS keyring, Shamir quorum, multi-recipient envelopes, header rotation |
 | [`ferroseal-cli`](crates/ferroseal-cli) | **Core** | `#![forbid(unsafe_code)]` | `ferroseal` command-line tool (`encrypt`, `decrypt`, `verify`, `inspect`, `rotate`, `keygen`, `quorum`, `pack`, `info`) |
 | [`ferroseal-wasm`](crates/ferroseal-wasm) | **Beta** | `#![forbid(unsafe_code)]` | `wasm32-unknown-unknown` bindings powering the zero-backend browser playground (`web/`) |
 | [`ferroseal-ffi`](crates/ferroseal-ffi) | **Beta** | C-ABI boundary | C-compatible shared/static library (`cdylib` / `staticlib`) for C, C++, Python, and Go callers |

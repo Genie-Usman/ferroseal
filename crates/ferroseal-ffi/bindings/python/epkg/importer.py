@@ -34,56 +34,63 @@ class EpkgLoader(importlib.abc.ExecutionLoader):
         return None
 
     def exec_module(self, module: Any) -> None:
-        # 1. Suppress disk bytecode generation during in-memory import
-        prev_dont_write_bytecode = sys.dont_write_bytecode
-        sys.dont_write_bytecode = True
+        # In-memory compile() + exec() never writes .pyc files to disk, so we avoid
+        # mutating the process-global `sys.dont_write_bytecode` flag across threads.
+        raw_bytes = self._archive.read_entry(self._rel_path)
+        source_code = raw_bytes.decode("utf-8")
 
-        try:
-            # 2. Retrieve decrypted source code directly from in-memory archive
-            raw_bytes = self._archive.read_entry(self._rel_path)
-            source_code = raw_bytes.decode("utf-8")
+        code_obj = compile(
+            source_code,
+            self._virtual_filename,
+            "exec",
+            dont_inherit=True,
+        )
 
-            # 3. Compile source into code object in-memory
-            code_obj = compile(
-                source_code,
-                self._virtual_filename,
-                "exec",
-                dont_inherit=True,
-            )
+        module.__file__ = self._virtual_filename
+        module.__loader__ = self
+        module.__spec__ = module.__spec__ or importlib.util.spec_from_loader(
+            self._fullname, self, is_package=self._is_package, origin=self._virtual_filename
+        )
+        module.__package__ = self._fullname if self._is_package else self._fullname.rpartition(".")[0]
 
-            # 4. Set standard module attributes
-            module.__file__ = self._virtual_filename
-            module.__loader__ = self
-            module.__spec__ = module.__spec__ or importlib.util.spec_from_loader(
-                self._fullname, self, is_package=self._is_package, origin=self._virtual_filename
-            )
-            module.__package__ = self._fullname if self._is_package else self._fullname.rpartition(".")[0]
+        if self._is_package:
+            module.__path__ = [self._virtual_path_entry]
 
-            if self._is_package:
-                module.__path__ = [self._virtual_path_entry]
-
-            # 5. Execute code object within module dictionary
-            exec(code_obj, module.__dict__)
-
-        finally:
-            sys.dont_write_bytecode = prev_dont_write_bytecode
+        exec(code_obj, module.__dict__)
 
     def get_data(self, path: str) -> bytes:
         """
         Load non-code static assets directly from the in-memory .epkg container.
-        Supports standard `importlib.resources` resource extraction.
+        Supports standard `importlib.resources` resource extraction, including
+        paths joined onto `<epkg:<root>/<dir>>/<asset>`.
         """
-        # Normalize virtual or relative path
         norm_path = path.replace("\\", "/")
         prefix = f"<epkg:{self._archive.root_name}/"
-        if norm_path.startswith(prefix) and norm_path.endswith(">"):
-            norm_path = norm_path[len(prefix):-1]
-        elif norm_path.startswith(f"{self._archive.root_name}/"):
-            pass
-        else:
-            norm_path = f"{self._archive.root_name}/{norm_path.lstrip('/')}"
+        if norm_path.startswith(prefix):
+            # Handle both `<epkg:root/a/b.txt>` and `<epkg:root/a>/b.txt`
+            rest = norm_path[len(prefix):]
+            if ">" in rest:
+                before_gt, after_gt = rest.split(">", 1)
+                after_clean = after_gt.lstrip("/")
+                norm_path = f"{before_gt.rstrip('/')}/{after_clean}" if after_clean else before_gt.rstrip("/")
+            else:
+                norm_path = rest
 
-        return self._archive.read_entry(norm_path)
+        norm_path = norm_path.lstrip("/")
+        parts = [p for p in norm_path.split("/") if p and p != "."]
+        if any(p == ".." for p in parts):
+            raise ValueError(f"Path traversal is not permitted in package resource: {path!r}")
+
+        candidate = "/".join(parts)
+        root_prefix = f"{self._archive.root_name}/"
+        if not candidate.startswith(root_prefix) and candidate != self._archive.root_name:
+            # Prefer exact archive-relative match first, falling back to root-prefixed lookup
+            try:
+                return self._archive.read_entry(candidate)
+            except KeyError:
+                candidate = f"{root_prefix}{candidate}"
+
+        return self._archive.read_entry(candidate)
 
     def is_package(self, fullname: str) -> bool:
         return self._is_package

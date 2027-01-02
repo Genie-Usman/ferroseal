@@ -43,14 +43,22 @@
 #![warn(clippy::pedantic)]
 #![allow(clippy::module_name_repetitions)]
 
+#[forbid(unsafe_code)]
 pub mod compress;
+#[forbid(unsafe_code)]
 pub mod crypto;
+#[forbid(unsafe_code)]
 pub mod error;
+#[forbid(unsafe_code)]
 pub mod fips;
+#[forbid(unsafe_code)]
 pub mod format;
+#[forbid(unsafe_code)]
 pub mod hw;
 pub mod memory;
+#[forbid(unsafe_code)]
 pub mod package;
+#[forbid(unsafe_code)]
 pub mod stream;
 
 pub use compress::{ChunkCompressor, ChunkDecompressor, CompressionAlgorithm};
