@@ -29,6 +29,7 @@ Thumbs.db
 # Logs, temporary files & local keys
 *.log
 *.epkg
+!tests/vectors/*.epkg
 *.key
 *.pfx
 *.pem
