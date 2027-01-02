@@ -41,7 +41,7 @@ fn test_multithreaded_c_abi_concurrency_stress() {
                         plain_bytes.as_ptr(),
                         plain_bytes.len(),
                         provider,
-                        EpkgCipherSuite::Aes256Gcm,
+                        EpkgCipherSuite::Aes256Gcm as i32,
                         65536,
                         &mut enc_ptr,
                         &mut enc_len,

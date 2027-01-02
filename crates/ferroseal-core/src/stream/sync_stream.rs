@@ -54,28 +54,30 @@ impl SyncEncryptor {
 
             let is_final = next_len == 0;
 
-            // Optional Pre-Encryption Compression
-            let (is_compressed, chunk_payload) = match header.compression {
-                CompressionAlgorithm::None => (false, current_buf[..current_len].to_vec()),
-                CompressionAlgorithm::Zstd => ChunkCompressor::compress(
-                    &current_buf[..current_len],
-                    header.compression_level,
-                )?,
-            };
-
-            // Prepare chunk payload (compression framing + ciphertext + 16B tag)
-            let mut chunk_data = Vec::with_capacity(chunk_payload.len() + 21);
-            if header.compression != CompressionAlgorithm::None {
-                if is_compressed {
-                    chunk_data.push(COMPRESSION_FLAG_ZSTD);
-                    let raw_len = u32::try_from(current_len)
-                        .map_err(|_| CoreError::CryptoError("Chunk length exceeds u32".into()))?;
-                    chunk_data.extend_from_slice(&raw_len.to_be_bytes());
-                } else {
-                    chunk_data.push(COMPRESSION_FLAG_RAW);
+            // Prepare chunk payload (compression framing + plaintext, zeroized on drop)
+            let mut chunk_data = Zeroizing::new(Vec::with_capacity(current_len + 21));
+            match header.compression {
+                CompressionAlgorithm::None => {
+                    chunk_data.extend_from_slice(&current_buf[..current_len]);
+                }
+                CompressionAlgorithm::Zstd => {
+                    let (is_compressed, compressed_payload) = ChunkCompressor::compress(
+                        &current_buf[..current_len],
+                        header.compression_level,
+                    )?;
+                    let compressed_payload = Zeroizing::new(compressed_payload);
+                    if is_compressed {
+                        chunk_data.push(COMPRESSION_FLAG_ZSTD);
+                        let raw_len = u32::try_from(current_len).map_err(|_| {
+                            CoreError::CryptoError("Chunk length exceeds u32".into())
+                        })?;
+                        chunk_data.extend_from_slice(&raw_len.to_be_bytes());
+                    } else {
+                        chunk_data.push(COMPRESSION_FLAG_RAW);
+                    }
+                    chunk_data.extend_from_slice(&compressed_payload);
                 }
             }
-            chunk_data.extend_from_slice(&chunk_payload);
 
             let nonce = derive_chunk_nonce(&header.base_iv, chunk_index);
             let aad =

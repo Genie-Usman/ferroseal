@@ -4,7 +4,9 @@
 //! unlock stub (`ferroseal-sfx-gui`) with zero external compiler dependencies.
 
 use crate::cli::{CipherArg, PackArgs};
-use crate::commands::{collect_recipients, wrap_recipient_slot};
+use crate::commands::{
+    collect_recipients, create_sibling_temp_file, ensure_distinct_output, wrap_recipient_slot,
+};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ferroseal_core::crypto::CipherSuite;
@@ -132,7 +134,7 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
     let stub_bytes = resolve_stub_bytes(args.stub.as_deref(), args.gui)?;
     let stub_len = stub_bytes.len() as u64;
 
-    // 5. Setup output destination
+    // 5. Setup output destination (reject in-place overwrite & write atomically via sibling temp)
     let output_path = args.output.unwrap_or_else(|| {
         let stem = args.input.file_stem().unwrap_or_default().to_string_lossy();
         #[cfg(windows)]
@@ -141,66 +143,69 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
         let ext = "bin";
         PathBuf::from(format!("{stem}_protected.{ext}"))
     });
+    ensure_distinct_output(&args.input, &output_path)?;
 
-    let out_file = File::create(&output_path)
-        .with_context(|| format!("Failed to create output file: {:?}", output_path))?;
-    let mut out_writer = BufWriter::new(out_file);
+    let mut temp_out = create_sibling_temp_file(&output_path)?;
+    let payload_len = {
+        let mut out_writer = BufWriter::new(temp_out.as_file_mut());
 
-    // 6. Write Canonical Untampered Stub
-    out_writer
-        .write_all(&stub_bytes)
-        .context("Failed to write SFX launcher stub")?;
+        // 6. Write Canonical Untampered Stub
+        out_writer
+            .write_all(&stub_bytes)
+            .context("Failed to write SFX launcher stub")?;
 
-    // 7. Stream Encrypt payload directly into output file (Constant Memory O(1))
-    let parallel_cfg = args
-        .threads
-        .map(|t| ferroseal_core::stream::ParallelConfig {
-            num_workers: t,
-            channel_capacity: t * 2,
-        });
+        // 7. Stream Encrypt payload directly into temporary file (Constant Memory O(1))
+        let parallel_cfg = args
+            .threads
+            .map(|t| ferroseal_core::stream::ParallelConfig {
+                num_workers: t,
+                channel_capacity: t * 2,
+            });
 
-    let reader = BufReader::new(in_file);
-    let mut progress_reader = pb.wrap_read(reader);
+        let reader = BufReader::new(in_file);
+        let mut progress_reader = pb.wrap_read(reader);
 
-    let enc_res = if args.threads == Some(1) {
-        SyncEncryptor::encrypt(&mut progress_reader, &mut out_writer, &dek, &mut header)
-    } else {
-        ferroseal_core::stream::ParallelStreamEncryptor::encrypt(
-            &mut progress_reader,
-            &mut out_writer,
-            &dek,
-            &mut header,
-            parallel_cfg,
-        )
+        let enc_res = if args.threads == Some(1) {
+            SyncEncryptor::encrypt(&mut progress_reader, &mut out_writer, &dek, &mut header)
+        } else {
+            ferroseal_core::stream::ParallelStreamEncryptor::encrypt(
+                &mut progress_reader,
+                &mut out_writer,
+                &dek,
+                &mut header,
+                parallel_cfg,
+            )
+        };
+        enc_res.context("Payload encryption failed")?;
+
+        out_writer.flush()?;
+
+        let current_len = out_writer
+            .get_ref()
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let payload_len = current_len.saturating_sub(stub_len);
+
+        // 8. Build and write 64-Byte SFX Trailer
+        let mut trailer = [0u8; 64];
+        trailer[0..8].copy_from_slice(&stub_len.to_le_bytes());
+        trailer[8..16].copy_from_slice(&payload_len.to_le_bytes());
+
+        let masked_name =
+            ferroseal_core::format::mask_sfx_filename(&original_filename, &header.kdf_salt);
+        trailer[16..56].copy_from_slice(&masked_name);
+        trailer[56..64].copy_from_slice(SFX_MAGIC);
+
+        out_writer.write_all(&trailer)?;
+        out_writer.flush()?;
+        payload_len
     };
-    if let Err(e) = enc_res {
-        drop(out_writer);
-        let _ = std::fs::remove_file(&output_path);
-        return Err(e).context("Payload encryption failed");
-    }
 
-    out_writer.flush()?;
-
-    let current_len = out_writer
-        .get_ref()
-        .metadata()
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let payload_len = current_len.saturating_sub(stub_len);
-
-    // 8. Build and write 64-Byte SFX Trailer
-    let mut trailer = [0u8; 64];
-    trailer[0..8].copy_from_slice(&stub_len.to_le_bytes());
-    trailer[8..16].copy_from_slice(&payload_len.to_le_bytes());
-
-    let masked_name =
-        ferroseal_core::format::mask_sfx_filename(&original_filename, &header.kdf_salt);
-    trailer[16..56].copy_from_slice(&masked_name);
-    trailer[56..64].copy_from_slice(SFX_MAGIC);
-
-    out_writer.write_all(&trailer)?;
-    out_writer.flush()?;
-    drop(out_writer);
+    temp_out
+        .persist(&output_path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Failed to finalize SFX executable: {:?}", output_path))?;
 
     pb.finish_and_clear();
 
@@ -285,17 +290,16 @@ fn resolve_stub_bytes(custom_stub: Option<&Path>, gui_mode: bool) -> Result<Vec<
             if !is_debug_dir {
                 candidates.push(dir.join(&bin_name));
                 candidates.push(dir.join("sfx-stubs").join(&bin_name));
+                candidates.push(dir.join("../libexec/sfx-stubs").join(&bin_name));
             }
         }
     }
 
-    // 2. Prefer stripped release builds in workspace
-    candidates.push(PathBuf::from(format!("target/release/{bin_name}")));
-    candidates.push(PathBuf::from(format!("../target/release/{bin_name}")));
-
-    // 3. Fallback to debug builds only during local development
+    // 2. Workspace-relative lookup strictly gated to debug builds (prevents CWD binary planting CWE-426/427 in release)
     #[cfg(debug_assertions)]
     {
+        candidates.push(PathBuf::from(format!("target/release/{bin_name}")));
+        candidates.push(PathBuf::from(format!("../target/release/{bin_name}")));
         if let Ok(current_exe) = std::env::current_exe() {
             if let Some(dir) = current_exe.parent() {
                 candidates.push(dir.join(&bin_name));

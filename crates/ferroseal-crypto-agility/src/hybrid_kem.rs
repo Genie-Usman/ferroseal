@@ -37,6 +37,39 @@ pub const HYBRID_SK_LEN: usize = 32 + ML_KEM_768_SK_LEN;
 /// Total hybrid ciphertext length (32 + 1088 = 1120 bytes).
 pub const HYBRID_CT_LEN: usize = 32 + ML_KEM_768_CT_LEN;
 
+/// ML-KEM modulus $q = 3329$ (FIPS 203).
+const ML_KEM_MODULUS_Q: u16 = 3329;
+/// Byte length of the encoded polynomial vector $\hat{t}$ in an ML-KEM-768 encapsulation key ($384 \times 3 = 1152$).
+const ML_KEM_768_T_HAT_LEN: usize = 384 * 3;
+
+/// Enforce the FIPS 203 §7.2 encapsulation key modulus check.
+///
+/// Rejects any ML-KEM-768 public key whose length is not 1184 bytes or whose
+/// 12-bit encoded coefficients in $\hat{t}$ are $\ge 3329$. This defends against
+/// `ml-kem 0.2.3`'s silent `% 3329` reduction during decoding, preventing key-aliasing
+/// attacks that break `MAL-BIND-K-PK`.
+fn validate_ml_kem_768_ek(ek_bytes: &[u8]) -> Result<()> {
+    if ek_bytes.len() != ML_KEM_768_PK_LEN {
+        return Err(CoreError::CryptoError(format!(
+            "Invalid ML-KEM-768 public key length: expected {ML_KEM_768_PK_LEN}, got {}",
+            ek_bytes.len()
+        )));
+    }
+
+    for chunk in ek_bytes[..ML_KEM_768_T_HAT_LEN].chunks_exact(3) {
+        let c0 = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0F) << 8);
+        let c1 = (u16::from(chunk[1]) >> 4) | (u16::from(chunk[2]) << 4);
+        if c0 >= ML_KEM_MODULUS_Q || c1 >= ML_KEM_MODULUS_Q {
+            return Err(CoreError::CryptoError(
+                "Invalid ML-KEM-768 public key: coefficient >= 3329 (fails FIPS 203 §7.2 modulus check)"
+                    .into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Hybrid public key containing both X25519 and ML-KEM-768 components.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridPublicKey {
@@ -71,6 +104,7 @@ impl HybridPublicKey {
         let mut x25519_pk = [0u8; 32];
         x25519_pk.copy_from_slice(&slice[..32]);
         let ml_kem_pk = slice[32..].to_vec();
+        validate_ml_kem_768_ek(&ml_kem_pk)?;
 
         Ok(Self {
             x25519_pk,
@@ -214,7 +248,8 @@ impl HybridKem {
             ));
         }
 
-        // 2. Post-quantum ML-KEM-768 Encapsulation
+        // 2. Post-quantum ML-KEM-768 Encapsulation (with strict FIPS 203 §7.2 modulus check)
+        validate_ml_kem_768_ek(&recipient_pk.ml_kem_pk)?;
         let ek = EncapsulationKey::<MlKem768Params>::from_bytes(
             recipient_pk.ml_kem_pk.as_slice().try_into().map_err(|_| {
                 CoreError::CryptoError("Invalid ML-KEM-768 public key length".into())
@@ -230,10 +265,11 @@ impl HybridKem {
             ml_kem_ciphertext: ct_pqc.as_slice().to_vec(),
         };
 
-        // 3. HKDF-SHA256 Shared Secret Combination (binds ciphertext + recipient static X25519 PK)
-        let mut salt = Vec::with_capacity(HYBRID_CT_LEN + 32);
+        // 3. HKDF-SHA256 Shared Secret Combination (binds ciphertext + recipient static X25519 PK + ML-KEM-768 PK)
+        let mut salt = Vec::with_capacity(HYBRID_CT_LEN + HYBRID_PK_LEN);
         salt.extend_from_slice(&hybrid_ct.to_bytes());
         salt.extend_from_slice(&recipient_pk.x25519_pk);
+        salt.extend_from_slice(&recipient_pk.ml_kem_pk);
         let shared_kek = Self::combine_secrets(ss_classical.as_bytes(), ss_pqc.as_slice(), &salt)?;
 
         Ok((hybrid_ct, shared_kek))
@@ -258,6 +294,16 @@ impl HybridKem {
         }
 
         // 2. Post-quantum ML-KEM-768 Decapsulation
+        if recipient_sk.ml_kem_sk.len() != ML_KEM_768_SK_LEN {
+            return Err(CoreError::CryptoError(
+                "Invalid ML-KEM-768 secret key length".into(),
+            ));
+        }
+        // FIPS 203 decapsulation key layout: dk_PKE (1152) || ek (1184) || H(ek) (32) || z (32)
+        let embedded_ek =
+            &recipient_sk.ml_kem_sk[ML_KEM_768_T_HAT_LEN..ML_KEM_768_T_HAT_LEN + ML_KEM_768_PK_LEN];
+        validate_ml_kem_768_ek(embedded_ek)?;
+
         let dk = DecapsulationKey::<MlKem768Params>::from_bytes(
             recipient_sk.ml_kem_sk.as_slice().try_into().map_err(|_| {
                 CoreError::CryptoError("Invalid ML-KEM-768 secret key length".into())
@@ -274,10 +320,12 @@ impl HybridKem {
             .decapsulate(ct_arr)
             .map_err(|()| CoreError::AuthFailure)?;
 
-        // 3. HKDF-SHA256 Combination (binds ciphertext + recipient static X25519 PK)
-        let mut salt = Vec::with_capacity(HYBRID_CT_LEN + 32);
+        // 3. HKDF-SHA256 Combination (binds ciphertext + recipient static X25519 PK + ML-KEM-768 PK)
+        let ek_bytes = dk.encapsulation_key().as_bytes();
+        let mut salt = Vec::with_capacity(HYBRID_CT_LEN + HYBRID_PK_LEN);
         salt.extend_from_slice(&ciphertext.to_bytes());
         salt.extend_from_slice(pk_classical.as_bytes());
+        salt.extend_from_slice(ek_bytes.as_slice());
         Self::combine_secrets(ss_classical.as_bytes(), ss_pqc.as_slice(), &salt)
     }
 
@@ -614,5 +662,36 @@ mod tests {
         // Unrelated hybrid key must fail
         let (_, wrong_sk) = HybridKem::generate_keypair();
         assert!(unwrap_from_header_with_hybrid(&header, &wrong_sk).is_err());
+    }
+
+    #[test]
+    fn test_fips203_rejects_aliased_ml_kem_encapsulation_key() {
+        let (pk, _sk) = HybridKem::generate_keypair();
+        let mut aliased_bytes = pk.to_bytes();
+
+        // Find a 3-byte pair in t_hat whose first 12-bit coefficient c0 < 4096 - 3329 (= 767)
+        // so that c0 + 3329 fits in 12 bits and aliases to c0 modulo 3329.
+        let mut forged = false;
+        for chunk in aliased_bytes[32..32 + ML_KEM_768_T_HAT_LEN].chunks_exact_mut(3) {
+            let c0 = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0F) << 8);
+            if c0 < 4096 - ML_KEM_MODULUS_Q {
+                let bad_c0 = c0 + ML_KEM_MODULUS_Q;
+                chunk[0] = (bad_c0 & 0xFF) as u8;
+                chunk[1] = (chunk[1] & 0xF0) | ((bad_c0 >> 8) as u8 & 0x0F);
+                forged = true;
+                break;
+            }
+        }
+        assert!(forged, "Expected at least one coefficient < 767");
+
+        // Must fail on parse
+        assert!(HybridPublicKey::from_bytes(&aliased_bytes).is_err());
+
+        // Must also fail if constructed manually and passed directly to encapsulate_hybrid
+        let manual_bad_pk = HybridPublicKey {
+            x25519_pk: pk.x25519_pk,
+            ml_kem_pk: aliased_bytes[32..].to_vec(),
+        };
+        assert!(HybridKem::encapsulate_hybrid(&manual_bad_pk).is_err());
     }
 }

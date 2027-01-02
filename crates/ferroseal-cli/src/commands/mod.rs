@@ -122,6 +122,49 @@ pub fn parse_identity_str(content: &str) -> Result<ParsedIdentity> {
     Ok(ParsedIdentity::X25519(Zeroizing::new(sk)))
 }
 
+/// Check whether two paths resolve to the same existing file on disk.
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if !a.exists() || !b.exists() {
+        return false;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Refuse destructive in-place operations where `input` and `output` refer to the same file.
+pub fn ensure_distinct_output(input: &Path, output: &Path) -> Result<()> {
+    if paths_refer_to_same_file(input, output) {
+        anyhow::bail!(
+            "Refusing to overwrite input file '{}' in place; specify a different output path",
+            input.display()
+        );
+    }
+    Ok(())
+}
+
+/// Create a sibling temporary file in the same directory as `output` for atomic replacement.
+pub fn create_sibling_temp_file(output: &Path) -> Result<tempfile::NamedTempFile> {
+    let dest_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tempfile::NamedTempFile::new_in(dest_parent)
+        .with_context(|| format!("Failed to create temporary output file near {:?}", output))
+}
+
 /// Unwrap the DEK from a container header using any combination of hybrid PQ identity,
 /// classical X25519 identity, Shamir quorum shares, or passphrase.
 pub fn unwrap_dek_from_header(

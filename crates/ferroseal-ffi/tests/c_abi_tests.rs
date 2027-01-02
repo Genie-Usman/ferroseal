@@ -33,7 +33,7 @@ fn test_c_abi_buffer_encrypt_decrypt_roundtrip() {
             plaintext.as_ptr(),
             plaintext.len(),
             provider,
-            EpkgCipherSuite::Aes256Gcm,
+            EpkgCipherSuite::Aes256Gcm as i32,
             65536,
             &mut out_ptr,
             &mut out_len,
@@ -119,7 +119,7 @@ fn test_c_abi_file_encrypt_decrypt_and_rotate() {
                 in_c.as_ptr(),
                 enc_c.as_ptr(),
                 prov1,
-                EpkgCipherSuite::Aes256Gcm,
+                EpkgCipherSuite::Aes256Gcm as i32,
                 65536
             ),
             EpkgErrorCode::Ok
@@ -183,7 +183,7 @@ fn test_c_abi_null_pointer_and_error_reporting() {
             ptr::null(),
             ptr::null(),
             ptr::null(),
-            EpkgCipherSuite::Aes256Gcm,
+            EpkgCipherSuite::Aes256Gcm as i32,
             65536,
         );
         assert_eq!(code, EpkgErrorCode::ErrNullPointer);
@@ -243,7 +243,7 @@ fn test_c_abi_package_open_and_module_read() {
                 pkg_raw.as_ptr(),
                 pkg_raw.len(),
                 provider,
-                EpkgCipherSuite::Aes256Gcm,
+                EpkgCipherSuite::Aes256Gcm as i32,
                 65536,
                 &mut enc_ptr,
                 &mut enc_len

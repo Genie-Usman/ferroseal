@@ -1,7 +1,9 @@
 //! Encryption command implementation.
 
 use crate::cli::{CipherArg, EncryptArgs};
-use crate::commands::{collect_recipients, wrap_recipient_slot};
+use crate::commands::{
+    collect_recipients, create_sibling_temp_file, ensure_distinct_output, wrap_recipient_slot,
+};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ferroseal_core::crypto::CipherSuite;
@@ -190,40 +192,43 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
         channel_capacity: t * 2,
     });
 
-    // 5. Stream encryption: Direct Files vs POSIX Stdin/Stdout Piping
+    // 5. Stream encryption: Direct Files (atomic temp + persist) vs POSIX Stdin/Stdout Piping
     let (bytes_encrypted, in_label, out_label) = match (&args.input, &resolved_output) {
         (Some(in_path), Some(out_path)) => {
+            ensure_distinct_output(in_path, out_path)?;
             let in_file = File::open(in_path)
                 .with_context(|| format!("Failed to open input file: {:?}", in_path))?;
             let in_len = in_file.metadata().map(|m| m.len()).unwrap_or(0);
-            let out_file = File::create(out_path)
-                .with_context(|| format!("Failed to create output file: {:?}", out_path))?;
+            let mut temp_out = create_sibling_temp_file(out_path)?;
 
             let pb = create_progress_bar(in_len, quiet_mode || json_mode);
-            let mut reader = BufReader::with_capacity(args.chunk_size as usize, in_file);
-            let writer = BufWriter::with_capacity(args.chunk_size as usize + 16, out_file);
-            let mut progress_writer = pb.wrap_write(writer);
-
-            let enc_res = if args.threads == Some(1) {
-                SyncEncryptor::encrypt(&mut reader, &mut progress_writer, &dek, &mut header)
-            } else {
-                ParallelStreamEncryptor::encrypt(
-                    &mut reader,
-                    &mut progress_writer,
-                    &dek,
-                    &mut header,
-                    parallel_cfg,
-                )
-            };
-            drop(progress_writer);
-            pb.finish_and_clear();
-            let n = match enc_res {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = std::fs::remove_file(out_path);
-                    return Err(e).context("Encryption failed");
+            let enc_res = {
+                let mut reader = BufReader::with_capacity(args.chunk_size as usize, in_file);
+                let writer =
+                    BufWriter::with_capacity(args.chunk_size as usize + 16, temp_out.as_file_mut());
+                let mut progress_writer = pb.wrap_write(writer);
+                let res = if args.threads == Some(1) {
+                    SyncEncryptor::encrypt(&mut reader, &mut progress_writer, &dek, &mut header)
+                } else {
+                    ParallelStreamEncryptor::encrypt(
+                        &mut reader,
+                        &mut progress_writer,
+                        &dek,
+                        &mut header,
+                        parallel_cfg,
+                    )
+                };
+                if res.is_ok() {
+                    progress_writer.flush()?;
                 }
+                res
             };
+            pb.finish_and_clear();
+            let n = enc_res.context("Encryption failed")?;
+            temp_out
+                .persist(out_path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("Failed to finalize output file: {:?}", out_path))?;
 
             (
                 n,
@@ -233,37 +238,40 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
         }
         (Some(in_path), None) => {
             let default_out = PathBuf::from(format!("{}.epkg", in_path.display()));
+            ensure_distinct_output(in_path, &default_out)?;
             let in_file = File::open(in_path)
                 .with_context(|| format!("Failed to open input file: {:?}", in_path))?;
             let in_len = in_file.metadata().map(|m| m.len()).unwrap_or(0);
-            let out_file = File::create(&default_out)
-                .with_context(|| format!("Failed to create output file: {:?}", default_out))?;
+            let mut temp_out = create_sibling_temp_file(&default_out)?;
 
             let pb = create_progress_bar(in_len, quiet_mode || json_mode);
-            let mut reader = BufReader::with_capacity(args.chunk_size as usize, in_file);
-            let writer = BufWriter::with_capacity(args.chunk_size as usize + 16, out_file);
-            let mut progress_writer = pb.wrap_write(writer);
-
-            let enc_res = if args.threads == Some(1) {
-                SyncEncryptor::encrypt(&mut reader, &mut progress_writer, &dek, &mut header)
-            } else {
-                ParallelStreamEncryptor::encrypt(
-                    &mut reader,
-                    &mut progress_writer,
-                    &dek,
-                    &mut header,
-                    parallel_cfg,
-                )
-            };
-            drop(progress_writer);
-            pb.finish_and_clear();
-            let n = match enc_res {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&default_out);
-                    return Err(e).context("Encryption failed");
+            let enc_res = {
+                let mut reader = BufReader::with_capacity(args.chunk_size as usize, in_file);
+                let writer =
+                    BufWriter::with_capacity(args.chunk_size as usize + 16, temp_out.as_file_mut());
+                let mut progress_writer = pb.wrap_write(writer);
+                let res = if args.threads == Some(1) {
+                    SyncEncryptor::encrypt(&mut reader, &mut progress_writer, &dek, &mut header)
+                } else {
+                    ParallelStreamEncryptor::encrypt(
+                        &mut reader,
+                        &mut progress_writer,
+                        &dek,
+                        &mut header,
+                        parallel_cfg,
+                    )
+                };
+                if res.is_ok() {
+                    progress_writer.flush()?;
                 }
+                res
             };
+            pb.finish_and_clear();
+            let n = enc_res.context("Encryption failed")?;
+            temp_out
+                .persist(&default_out)
+                .map_err(|e| e.error)
+                .with_context(|| format!("Failed to finalize output file: {:?}", default_out))?;
 
             (
                 n,
@@ -272,20 +280,22 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             )
         }
         (None, Some(out_path)) => {
-            let out_file = File::create(out_path)
-                .with_context(|| format!("Failed to create output file: {:?}", out_path))?;
-            let mut reader = stdin().lock();
-            let mut writer = BufWriter::with_capacity(args.chunk_size as usize + 16, out_file);
-
-            let enc_res = SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header);
-            drop(writer);
-            let n = match enc_res {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = std::fs::remove_file(out_path);
-                    return Err(e).context("Encryption failed from stdin");
+            let mut temp_out = create_sibling_temp_file(out_path)?;
+            let enc_res = {
+                let mut reader = stdin().lock();
+                let mut writer =
+                    BufWriter::with_capacity(args.chunk_size as usize + 16, temp_out.as_file_mut());
+                let res = SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header);
+                if res.is_ok() {
+                    writer.flush()?;
                 }
+                res
             };
+            let n = enc_res.context("Encryption failed from stdin")?;
+            temp_out
+                .persist(out_path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("Failed to finalize output file: {:?}", out_path))?;
 
             (n, "<stdin>".into(), out_path.display().to_string())
         }

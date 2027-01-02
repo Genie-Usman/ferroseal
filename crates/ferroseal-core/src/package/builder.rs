@@ -1,11 +1,16 @@
 //! Package builder for constructing in-memory virtual package archives.
 
 use crate::error::{CoreError, Result};
-use crate::package::manifest::{PackageEntry, PackageManifest, PACKAGE_MAGIC};
+use crate::package::manifest::{
+    validate_package_path, validate_root_name, PackageEntry, PackageManifest, PACKAGE_MAGIC,
+};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+
+/// Maximum directory nesting depth when scanning source trees.
+const MAX_SCAN_DEPTH: usize = 128;
 
 /// In-memory builder for constructing package archive streams.
 #[derive(Default)]
@@ -75,23 +80,25 @@ impl PackageBuilder {
             ToString::to_string,
         );
 
+        validate_root_name(&root_name)?;
         let mut builder = Self::new(&root_name);
-        scan_directory_recursive(dir_path, dir_path, &root_name, &mut builder)?;
+        scan_directory_recursive(dir_path, dir_path, &root_name, &mut builder, 0)?;
         builder.finish()
     }
 
     /// Assemble and serialize the complete package archive bytes.
     ///
     /// # Errors
-    /// Returns `CoreError` on serialization failure.
-    #[allow(clippy::cast_possible_truncation)]
+    /// Returns `CoreError` on serialization failure or unsafe paths.
     pub fn finish(self) -> Result<Vec<u8>> {
+        validate_root_name(&self.root_name)?;
         let mut entries = Vec::new();
         let mut payload_bytes = Vec::new();
         let mut current_offset: u64 = 0;
 
         // 1. Add directories to entries
         for dir in &self.directories {
+            validate_package_path(dir)?;
             let is_package = self.files.keys().any(|f| {
                 f.starts_with(dir) && (f.ends_with("/__init__.py") || f.ends_with("/package.json"))
             });
@@ -107,6 +114,7 @@ impl PackageBuilder {
 
         // 2. Add files and copy data into continuous payload stream
         for (rel_path, data) in self.files {
+            validate_package_path(&rel_path)?;
             let file_size = data.len() as u64;
             let is_init_py = rel_path.ends_with("/__init__.py") || rel_path == "__init__.py";
 
@@ -126,7 +134,9 @@ impl PackageBuilder {
         let manifest_json = serde_json::to_vec(&manifest)
             .map_err(|e| CoreError::InvalidHeader(format!("Failed to serialize manifest: {e}")))?;
 
-        let manifest_len = manifest_json.len() as u32;
+        let manifest_len = u32::try_from(manifest_json.len()).map_err(|_| {
+            CoreError::InvalidHeader("Package manifest JSON exceeds maximum u32 length".into())
+        })?;
 
         let total_size = 8 + 4 + manifest_json.len() + payload_bytes.len();
         let mut output = Vec::with_capacity(total_size);
@@ -147,7 +157,14 @@ fn scan_directory_recursive(
     current_dir: &Path,
     root_name: &str,
     builder: &mut PackageBuilder,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_SCAN_DEPTH {
+        return Err(CoreError::InvalidHeader(format!(
+            "Package directory nesting exceeds maximum depth ({MAX_SCAN_DEPTH})"
+        )));
+    }
+
     let read_dir = std::fs::read_dir(current_dir).map_err(|e| {
         CoreError::Io(std::io::Error::new(
             e.kind(),
@@ -165,6 +182,13 @@ fn scan_directory_recursive(
             continue;
         }
 
+        // Inspect DirEntry::file_type (does NOT follow symlinks) to block symlink escape & cycles
+        let file_type = entry.file_type().map_err(CoreError::Io)?;
+        if file_type.is_symlink() {
+            tracing::warn!("Skipping symlink during package scan: {}", path.display());
+            continue;
+        }
+
         let Ok(rel) = path.strip_prefix(base_dir) else {
             continue;
         };
@@ -176,10 +200,10 @@ fn scan_directory_recursive(
             format!("{root_name}/{rel_str}")
         };
 
-        if path.is_dir() {
+        if file_type.is_dir() {
             builder.add_dir(&virtual_path);
-            scan_directory_recursive(base_dir, &path, root_name, builder)?;
-        } else if path.is_file() {
+            scan_directory_recursive(base_dir, &path, root_name, builder, depth + 1)?;
+        } else if file_type.is_file() {
             let mut file = File::open(&path).map_err(CoreError::Io)?;
             let mut data = Vec::new();
             file.read_to_end(&mut data).map_err(CoreError::Io)?;

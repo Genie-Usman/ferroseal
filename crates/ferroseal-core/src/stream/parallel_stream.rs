@@ -13,7 +13,8 @@ use crate::format::ContainerHeader;
 use crate::memory::{SecretKey, ZeroizingBuffer};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use zeroize::Zeroizing;
 
 /// Configuration options for parallel stream encryption.
 #[derive(Debug, Clone, Copy)]
@@ -81,24 +82,24 @@ impl ParallelStreamEncryptor {
         let queue_cap = cfg.channel_capacity.max(num_workers * 2);
         let chunk_size = header.chunk_size as usize;
 
-        let (job_tx, job_rx) = bounded::<ChunkJob>(queue_cap);
-        let (res_tx, res_rx) = bounded::<Result<EncryptedChunk>>(queue_cap);
-        // Global in-flight permit semaphore: bounds total chunks across job queue,
-        // workers, result queue, and sequencer BTreeMap to `queue_cap` without deadlock.
-        let (permit_tx, permit_rx) = bounded::<()>(queue_cap);
-        for _ in 0..queue_cap {
-            let _ = permit_tx.send(());
-        }
-
-        // 2. Scoped concurrency: Reader (Producer), Worker Pool, and Sequencer (Writer)
+        // 2. Scoped concurrency: Reader (Producer), Worker Pool, and Sequencer (Writer).
+        // Channels are created strictly INSIDE `std::thread::scope` so that on any early
+        // error (or unwind) in `sequencer_loop`, `res_rx` and `permit_tx` are dropped BEFORE
+        // the scope attempts to join the producer and worker threads — eliminating deadlock.
         let total_plaintext_bytes = std::thread::scope(|scope| -> Result<u64> {
+            let (job_tx, job_rx) = bounded::<ChunkJob>(queue_cap);
+            let (res_tx, res_rx) = bounded::<Result<EncryptedChunk>>(queue_cap);
+            // Global in-flight permit semaphore: bounds total chunks across job queue,
+            // workers, result queue, and sequencer BTreeMap to `queue_cap` without deadlock.
+            let (permit_tx, permit_rx) = bounded::<()>(queue_cap);
+            for _ in 0..queue_cap {
+                let _ = permit_tx.send(());
+            }
+
             // A. Spawn Reader Thread (Producer)
-            let producer_job_tx = job_tx;
             let producer_res_tx = res_tx.clone();
             scope.spawn(move || {
-                if let Err(e) =
-                    Self::producer_loop(reader, &producer_job_tx, &permit_rx, chunk_size)
-                {
+                if let Err(e) = Self::producer_loop(reader, &job_tx, &permit_rx, chunk_size) {
                     let _ = producer_res_tx.send(Err(e));
                 }
             });
@@ -130,11 +131,13 @@ impl ParallelStreamEncryptor {
                 });
             }
 
-            // Drop master senders so receivers detect EOF once all spawned threads finish
+            // Drop master endpoints so producer/workers detect early termination cleanly
+            drop(job_rx);
             drop(res_tx);
 
-            // C. Sequencer Loop (on current thread)
-            Self::sequencer_loop(writer, &res_rx, &permit_tx)
+            // C. Sequencer Loop (on current thread); takes `res_rx` and `permit_tx` by value
+            // so both are guaranteed dropped on early Err or unwind before `scope` joins.
+            Self::sequencer_loop(writer, res_rx, permit_tx)
         })?;
 
         writer.flush()?;
@@ -202,35 +205,36 @@ impl ParallelStreamEncryptor {
         compression_level: i32,
     ) {
         while let Ok(job) = job_rx.recv() {
-            let (is_compressed, chunk_payload) = match compression {
-                CompressionAlgorithm::None => (false, job.data[..job.len].to_vec()),
-                CompressionAlgorithm::Zstd => {
-                    match ChunkCompressor::compress(&job.data[..job.len], compression_level) {
-                        Ok(res) => res,
-                        Err(e) => {
-                            let _ = res_tx.send(Err(e));
-                            break;
-                        }
-                    }
+            let mut chunk_data = Zeroizing::new(Vec::with_capacity(job.len + 21));
+            match compression {
+                CompressionAlgorithm::None => {
+                    chunk_data.extend_from_slice(&job.data[..job.len]);
                 }
-            };
-
-            let mut chunk_data = Vec::with_capacity(chunk_payload.len() + 21);
-            if compression != CompressionAlgorithm::None {
-                if is_compressed {
-                    chunk_data.push(COMPRESSION_FLAG_ZSTD);
-                    let Ok(raw_len) = u32::try_from(job.len) else {
-                        let _ = res_tx.send(Err(CoreError::CryptoError(
-                            "Chunk length exceeds u32".into(),
-                        )));
-                        break;
-                    };
-                    chunk_data.extend_from_slice(&raw_len.to_be_bytes());
-                } else {
-                    chunk_data.push(COMPRESSION_FLAG_RAW);
+                CompressionAlgorithm::Zstd => {
+                    let (is_compressed, compressed_payload) =
+                        match ChunkCompressor::compress(&job.data[..job.len], compression_level) {
+                            Ok(res) => res,
+                            Err(e) => {
+                                let _ = res_tx.send(Err(e));
+                                break;
+                            }
+                        };
+                    let compressed_payload = Zeroizing::new(compressed_payload);
+                    if is_compressed {
+                        chunk_data.push(COMPRESSION_FLAG_ZSTD);
+                        let Ok(raw_len) = u32::try_from(job.len) else {
+                            let _ = res_tx.send(Err(CoreError::CryptoError(
+                                "Chunk length exceeds u32".into(),
+                            )));
+                            break;
+                        };
+                        chunk_data.extend_from_slice(&raw_len.to_be_bytes());
+                    } else {
+                        chunk_data.push(COMPRESSION_FLAG_RAW);
+                    }
+                    chunk_data.extend_from_slice(&compressed_payload);
                 }
             }
-            chunk_data.extend_from_slice(&chunk_payload);
 
             let nonce = derive_chunk_nonce(base_iv, job.chunk_index);
             let aad = ChunkAad::new(file_id, version, job.chunk_index, job.is_final).to_bytes();
@@ -244,12 +248,14 @@ impl ParallelStreamEncryptor {
                         break;
                     };
 
+                    // `chunk_data` now holds authenticated ciphertext only; move it out without copying.
+                    let ciphertext = std::mem::take(&mut *chunk_data);
                     if res_tx
                         .send(Ok(EncryptedChunk {
                             chunk_index: job.chunk_index,
                             is_final: job.is_final,
                             frame_len,
-                            ciphertext: chunk_data,
+                            ciphertext,
                             plaintext_len: job.len,
                         }))
                         .is_err()
@@ -265,10 +271,11 @@ impl ParallelStreamEncryptor {
         }
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn sequencer_loop<W: Write>(
         writer: &mut W,
-        res_rx: &Receiver<Result<EncryptedChunk>>,
-        permit_tx: &Sender<()>,
+        res_rx: Receiver<Result<EncryptedChunk>>,
+        permit_tx: Sender<()>,
     ) -> Result<u64> {
         let mut expected_chunk_index: u64 = 0;
         let mut buffer = BTreeMap::<u64, EncryptedChunk>::new();
@@ -333,6 +340,7 @@ impl ParallelStreamEncryptor {
             match reader.read(&mut buf[total..]) {
                 Ok(0) => break,
                 Ok(n) => total += n,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
@@ -493,5 +501,59 @@ mod tests {
 
         assert_eq!(len, plaintext.len() as u64);
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn test_parallel_stream_early_write_error_does_not_deadlock() {
+        struct FailingWriter {
+            limit: usize,
+            written: usize,
+        }
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.written >= self.limit {
+                    return Err(std::io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "simulated disk full / broken pipe",
+                    ));
+                }
+                let n = buf.len().min(self.limit - self.written);
+                self.written += n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dek = SecretKey::generate();
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            4 * 1024,
+            dek.as_bytes().to_vec(),
+            [0x55; 16],
+            64 * 1024,
+            3,
+            4,
+        );
+
+        // 64 chunks (256 KiB) with queue_cap = 4; writer fails after ~10 KiB (header + 2 chunks).
+        let plaintext = vec![0xABu8; 64 * 4 * 1024];
+        let mut writer = FailingWriter {
+            limit: 10 * 1024,
+            written: 0,
+        };
+
+        let res = ParallelStreamEncryptor::encrypt(
+            &mut Cursor::new(&plaintext),
+            &mut writer,
+            &dek,
+            &mut header,
+            Some(ParallelConfig {
+                num_workers: 4,
+                channel_capacity: 4,
+            }),
+        );
+        assert!(matches!(res, Err(CoreError::Io(_))));
     }
 }

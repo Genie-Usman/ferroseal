@@ -1,8 +1,9 @@
-//! Thread-local error string storage for detailed C-ABI diagnostics.
+//! Thread-local error string storage and panic guards for C-ABI diagnostics.
 
+use crate::types::EpkgErrorCode;
 use std::cell::RefCell;
-use std::ffi::CString;
 use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -22,6 +23,28 @@ pub fn clear_last_error() {
     });
 }
 
+/// Execute an FFI function body inside `std::panic::catch_unwind` so Rust panics never
+/// unwind across the `extern "C"` boundary or abruptly terminate a foreign host process.
+pub(crate) fn catch_ffi_error<F>(f: F) -> EpkgErrorCode
+where
+    F: FnOnce() -> EpkgErrorCode,
+{
+    if let Ok(code) = catch_unwind(AssertUnwindSafe(f)) {
+        code
+    } else {
+        set_last_error("Internal panic caught at FFI boundary");
+        EpkgErrorCode::ErrCrypto
+    }
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// Copy the last error message for the current thread into the user-supplied C string buffer.
 ///
 /// Returns the length in bytes written (excluding null terminator), or 0 if no error was set.
@@ -31,28 +54,38 @@ pub fn clear_last_error() {
 #[no_mangle]
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 pub unsafe extern "C" fn epkg_last_error_message(buf: *mut c_char, max_len: usize) -> i32 {
-    if buf.is_null() || max_len == 0 {
-        return 0;
-    }
-
-    LAST_ERROR.with(|err| {
-        let borrowed = err.borrow();
-        let Some(ref msg) = *borrowed else {
-            *buf = 0;
+    catch_unwind(AssertUnwindSafe(|| {
+        if buf.is_null() || max_len == 0 {
             return 0;
-        };
+        }
 
-        let Ok(c_str) = CString::new(msg.as_str()) else {
-            return 0;
-        };
+        LAST_ERROR.with(|err| {
+            let borrowed = err.borrow();
+            let Some(ref msg) = *borrowed else {
+                *buf = 0;
+                return 0;
+            };
 
-        let bytes = c_str.as_bytes_with_nul();
-        let copy_len = bytes.len().min(max_len);
-        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), buf, copy_len);
+            // Sanitize any interior NUL bytes and truncate strictly on a UTF-8 char boundary
+            // so callers always receive a valid, NUL-terminated UTF-8 C string.
+            let sanitized: String = msg
+                .chars()
+                .map(|c| if c == '\0' { ' ' } else { c })
+                .collect();
+            let max_content = max_len.saturating_sub(1).min(i32::MAX as usize);
+            let copy_len = floor_char_boundary(&sanitized, max_content);
 
-        // Ensure null-termination even if truncated
-        *buf.add(copy_len - 1) = 0;
+            if copy_len > 0 {
+                std::ptr::copy_nonoverlapping(
+                    sanitized.as_bytes().as_ptr().cast::<c_char>(),
+                    buf,
+                    copy_len,
+                );
+            }
+            *buf.add(copy_len) = 0;
 
-        (copy_len - 1) as i32
-    })
+            copy_len as i32
+        })
+    }))
+    .unwrap_or(0)
 }

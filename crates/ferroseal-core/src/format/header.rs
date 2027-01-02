@@ -325,6 +325,12 @@ impl ContainerHeader {
         full_proto.header_mac = self.header_mac.to_vec();
 
         let encoded_proto = full_proto.encode_to_vec();
+        if encoded_proto.len() > MAX_HEADER_SIZE {
+            return Err(CoreError::InvalidHeader(format!(
+                "Serialized header length {} exceeds maximum allowed size ({MAX_HEADER_SIZE})",
+                encoded_proto.len()
+            )));
+        }
         let header_body_len = u32::try_from(encoded_proto.len())
             .map_err(|_| CoreError::InvalidHeader("Header body length exceeds u32".into()))?;
 
@@ -510,7 +516,11 @@ impl ContainerHeader {
 
         let mut custom_metadata = std::collections::BTreeMap::new();
         for entry in proto.custom_metadata {
-            custom_metadata.insert(entry.key, entry.value);
+            if custom_metadata.insert(entry.key, entry.value).is_some() {
+                return Err(CoreError::InvalidHeader(
+                    "Duplicate key in container custom_metadata".into(),
+                ));
+            }
         }
 
         let header = Self {
@@ -533,7 +543,19 @@ impl ContainerHeader {
             custom_metadata,
         };
 
-        // 5. Verify Header-MAC against the exact wire fields
+        // 5. Enforce strict Protobuf wire canonicality so unknown tags, duplicate
+        // fields, non-canonical varints, or out-of-order metadata entries can never
+        // be smuggled past the Header-MAC.
+        let mut canonical_full = header.canonical_proto();
+        canonical_full.header_mac = header.header_mac.to_vec();
+        if canonical_full.encode_to_vec() != body {
+            return Err(CoreError::InvalidHeader(
+                "Non-canonical protobuf encoding or unexpected trailing/unknown fields in header"
+                    .into(),
+            ));
+        }
+
+        // 6. Verify Header-MAC against the canonical wire fields
         if let Some(key) = mac_key {
             let canonical_payload = header.canonical_payload();
             verify_header_mac(key, &canonical_payload, &header.header_mac)?;
@@ -920,5 +942,54 @@ mod tests {
         assert_eq!(sanitize_sfx_filename("app..v2.exe"), "app..v2.exe");
         let huge_name = format!("{}.exe", "a".repeat(220));
         assert_eq!(sanitize_sfx_filename(&huge_name), "payload.exe");
+    }
+
+    #[test]
+    fn test_header_rejects_smuggled_unknown_protobuf_field_and_duplicate_metadata() {
+        let mac_key = SecretKey::new([0x33; 32]);
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            64 * 1024,
+            vec![0xAA; 48],
+            [0xBB; 16],
+            64 * 1024,
+            3,
+            4,
+        );
+        header.set_custom_metadata("env", "prod");
+
+        let valid_bytes = header.serialize(&mac_key).unwrap();
+
+        // 1. Append an unknown protobuf field (field 99, wire type 2 = length-delimited)
+        let mut smuggled_body = valid_bytes[10..].to_vec();
+        // Tag (99 << 3) | 2 = 794 => varint [0x9A, 0x06], length 4, payload "EVIL"
+        smuggled_body.extend_from_slice(&[0x9A, 0x06, 0x04, b'E', b'V', b'I', b'L']);
+        let mut smuggled_wire = Vec::new();
+        smuggled_wire.extend_from_slice(&valid_bytes[..6]);
+        smuggled_wire.extend_from_slice(&(u32::try_from(smuggled_body.len()).unwrap()).to_be_bytes());
+        smuggled_wire.extend_from_slice(&smuggled_body);
+
+        // Must fail BOTH with and without MAC verification
+        assert!(ContainerHeader::read_from(&mut std::io::Cursor::new(&smuggled_wire), None).is_err());
+        assert!(
+            ContainerHeader::read_from(&mut std::io::Cursor::new(&smuggled_wire), Some(&mac_key))
+                .is_err()
+        );
+
+        // 2. Inject a duplicate custom_metadata key ("env" = "staging")
+        let mut dup_proto = EpkgHeaderProto::decode_from_slice(&valid_bytes[10..]).unwrap();
+        dup_proto
+            .custom_metadata
+            .push(super::super::proto::MetadataEntryProto {
+                key: "env".into(),
+                value: "staging".into(),
+            });
+        let dup_body = dup_proto.encode_to_vec();
+        let mut dup_wire = Vec::new();
+        dup_wire.extend_from_slice(&valid_bytes[..6]);
+        dup_wire.extend_from_slice(&(u32::try_from(dup_body.len()).unwrap()).to_be_bytes());
+        dup_wire.extend_from_slice(&dup_body);
+
+        assert!(ContainerHeader::read_from(&mut std::io::Cursor::new(&dup_wire), None).is_err());
     }
 }

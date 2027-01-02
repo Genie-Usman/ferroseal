@@ -1,9 +1,60 @@
 //! Package manifest specification for in-memory virtual package archives.
 
+use crate::error::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 
 /// 8-byte Magic identifier for in-memory package archives.
 pub const PACKAGE_MAGIC: &[u8; 8] = b"EPKGPKG1";
+
+/// Validate a package root name as a single safe relative path segment.
+///
+/// # Errors
+/// Returns `CoreError::InvalidHeader` if the root name is empty or contains path separators,
+/// traversal segments, drive prefixes, or control characters.
+pub fn validate_root_name(root_name: &str) -> Result<()> {
+    if root_name.is_empty()
+        || root_name == "."
+        || root_name == ".."
+        || root_name.contains('/')
+        || root_name.contains('\\')
+        || root_name.contains(':')
+        || root_name.chars().any(char::is_control)
+    {
+        return Err(CoreError::InvalidHeader(format!(
+            "Unsafe package root name: '{root_name}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a normalized relative package entry path against Zip-Slip / path traversal attacks.
+///
+/// Rejects empty paths, leading/trailing slashes, backslashes, NUL/control characters,
+/// Windows drive/stream colons, and `.` / `..` segments.
+///
+/// # Errors
+/// Returns `CoreError::InvalidHeader` if the entry path is unsafe.
+pub fn validate_package_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || path.chars().any(char::is_control)
+    {
+        return Err(CoreError::InvalidHeader(format!(
+            "Unsafe package entry path: '{path}'"
+        )));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(CoreError::InvalidHeader(format!(
+                "Unsafe path traversal segment in package entry: '{path}'"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Manifest describing all files, modules, and directory structures inside the package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,9 +119,11 @@ impl PackageManifest {
             return Some((entry, false));
         }
 
-        // 3. Try exact path match
+        // 3. Try exact path match (files only — never return a directory entry as a Python module)
         if let Some(entry) = self.find_entry(&rel_path) {
-            return Some((entry, entry.is_package));
+            if !entry.is_dir {
+                return Some((entry, entry.is_package));
+            }
         }
 
         None

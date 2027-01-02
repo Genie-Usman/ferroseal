@@ -34,6 +34,18 @@ pub enum EpkgCipherSuite {
     ChaCha20Poly1305 = 2,
 }
 
+impl TryFrom<i32> for EpkgCipherSuite {
+    type Error = ();
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Aes256Gcm),
+            2 => Ok(Self::ChaCha20Poly1305),
+            _ => Err(()),
+        }
+    }
+}
+
 impl EpkgCipherSuite {
     /// Convert to internal `CipherSuite`.
     #[must_use]

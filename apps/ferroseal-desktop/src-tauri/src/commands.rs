@@ -255,90 +255,98 @@ pub fn execute_encryption_core_with_resources(
         None
     };
 
-    // 5. Open files and stream
+    // 5. Refuse destructive in-place overwrite and stream into a sibling temp file
+    ensure_distinct_output_path(&in_path, &out_path)?;
     let in_file = File::open(&in_path)
         .map_err(|e| format!("Failed to open input file '{}': {e}", in_path.display()))?;
-    let out_file = File::create(&out_path)
-        .map_err(|e| format!("Failed to create output file '{}': {e}", out_path.display()))?;
+    let mut temp_out = create_sibling_temp_file(&out_path)?;
 
-    let mut reader = ProgressCancelReader::new(
-        BufReader::with_capacity(req.chunk_size as usize, in_file),
-        job_id.to_string(),
-        in_len,
-        Arc::clone(cancel_flag),
-        progress_cb,
-        if stub_bytes_opt.is_some() {
-            "packing_sfx"
+    let bytes_encrypted = {
+        let mut reader = ProgressCancelReader::new(
+            BufReader::with_capacity(req.chunk_size as usize, in_file),
+            job_id.to_string(),
+            in_len,
+            Arc::clone(cancel_flag),
+            progress_cb,
+            if stub_bytes_opt.is_some() {
+                "packing_sfx"
+            } else {
+                "encrypting"
+            },
+        );
+
+        let mut writer = BufWriter::with_capacity(req.chunk_size as usize + 16, temp_out.as_file_mut());
+
+        // If packing SFX, write the canonical stub executable first
+        if let Some(ref stub_bytes) = stub_bytes_opt {
+            use std::io::Write;
+            writer
+                .write_all(stub_bytes)
+                .map_err(|e| format!("Failed to write SFX launcher stub: {e}"))?;
+        }
+
+        let parallel_cfg = req.threads.map(|t| ParallelConfig {
+            num_workers: t,
+            channel_capacity: t * 2,
+        });
+
+        let enc_result = if req.threads == Some(1) {
+            SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header)
         } else {
-            "encrypting"
-        },
-    );
+            ParallelStreamEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header, parallel_cfg)
+        };
 
-    let mut writer = BufWriter::with_capacity(req.chunk_size as usize + 16, out_file);
+        let bytes_encrypted = enc_result.map_err(|e| format!("Encryption streaming failed: {e}"))?;
 
-    // If packing SFX, write the canonical stub executable first
-    if let Some(ref stub_bytes) = stub_bytes_opt {
+        // If packing SFX, append the 64-byte SFX trailer
+        if let Some(ref stub_bytes) = stub_bytes_opt {
+            use std::io::Write;
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush stream: {e}"))?;
+
+            let current_len = writer
+                .get_ref()
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(stub_bytes.len() as u64 + bytes_encrypted);
+            let stub_len = stub_bytes.len() as u64;
+            let payload_len = current_len.saturating_sub(stub_len);
+
+            const SFX_MAGIC: &[u8; 8] = b"EPKGSFX\0";
+            let original_filename = in_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "payload.exe".to_string());
+
+            let mut trailer = [0u8; 64];
+            trailer[0..8].copy_from_slice(&stub_len.to_le_bytes());
+            trailer[8..16].copy_from_slice(&payload_len.to_le_bytes());
+            let masked_name =
+                ferroseal_core::format::mask_sfx_filename(&original_filename, &header.kdf_salt);
+            trailer[16..56].copy_from_slice(&masked_name);
+            trailer[56..64].copy_from_slice(SFX_MAGIC);
+
+            writer
+                .write_all(&trailer)
+                .map_err(|e| format!("Failed to write SFX trailer: {e}"))?;
+        }
+
         use std::io::Write;
         writer
-            .write_all(stub_bytes)
-            .map_err(|e| format!("Failed to write SFX launcher stub: {e}"))?;
-    }
+            .flush()
+            .map_err(|e| format!("Failed to flush encrypted output: {e}"))?;
 
-    let parallel_cfg = req.threads.map(|t| ParallelConfig {
-        num_workers: t,
-        channel_capacity: t * 2,
-    });
-
-    let enc_result = if req.threads == Some(1) {
-        SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header)
-    } else {
-        ParallelStreamEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header, parallel_cfg)
+        bytes_encrypted
     };
 
-    if let Err(e) = enc_result {
-        drop(writer);
-        let _ = std::fs::remove_file(&out_path);
-        return Err(format!("Encryption streaming failed: {e}"));
-    }
-
-    let bytes_encrypted = enc_result.map_err(|e| format!("Encryption failed: {e}"))?;
-
-    // If packing SFX, append the 64-byte SFX trailer
-    if let Some(ref stub_bytes) = stub_bytes_opt {
-        use std::io::Write;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed to flush stream: {e}"))?;
-
-        let current_len = std::fs::metadata(&out_path)
-            .map(|m| m.len())
-            .unwrap_or(stub_bytes.len() as u64 + bytes_encrypted);
-        let stub_len = stub_bytes.len() as u64;
-        let payload_len = current_len.saturating_sub(stub_len);
-
-        const SFX_MAGIC: &[u8; 8] = b"EPKGSFX\0";
-        let original_filename = in_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "payload.exe".to_string());
-
-        let mut trailer = [0u8; 64];
-        trailer[0..8].copy_from_slice(&stub_len.to_le_bytes());
-        trailer[8..16].copy_from_slice(&payload_len.to_le_bytes());
-        let masked_name =
-            ferroseal_core::format::mask_sfx_filename(&original_filename, &header.kdf_salt);
-        trailer[16..56].copy_from_slice(&masked_name);
-        trailer[56..64].copy_from_slice(SFX_MAGIC);
-
-        writer
-            .write_all(&trailer)
-            .map_err(|e| format!("Failed to write SFX trailer: {e}"))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed to flush SFX executable: {e}"))?;
-    }
-
-    drop(writer);
+    temp_out.persist(&out_path).map_err(|e| {
+        format!(
+            "Failed to finalize output file '{}': {}",
+            out_path.display(),
+            e.error
+        )
+    })?;
 
     #[cfg(unix)]
     if stub_bytes_opt.is_some() {
@@ -408,14 +416,12 @@ fn resolve_sfx_stub_bytes(gui_mode: bool, resource_dir: Option<&Path>) -> Result
         }
     }
 
-    // 3. Prefer stripped release builds in workspace
-    for prefix in ["", "../", "../../", "../../../"] {
-        candidates.push(PathBuf::from(format!("{prefix}target/release/{stub_name}")));
-    }
-
-    // 4. Fallback to debug builds only during local development
+    // 3. Workspace-relative stub lookup strictly gated to debug builds (blocks CWD binary planting CWE-426/427 in release)
     #[cfg(debug_assertions)]
     {
+        for prefix in ["", "../", "../../", "../../../"] {
+            candidates.push(PathBuf::from(format!("{prefix}target/release/{stub_name}")));
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join(&stub_name));
@@ -623,36 +629,43 @@ pub fn execute_decryption_core(
     }
     .map_err(|e| format!("Authentication/Decryption failure (incorrect passphrase/key or corrupt container): {e}"))?;
 
-    // 3. Reopen container and stream decrypt
-    let mut in_file_full =
-        File::open(&in_path).map_err(|e| format!("Failed to reopen container file: {e}"))?;
+    // 3. Refuse destructive in-place overwrite, rewind already-open handle, and decrypt into sibling temp file
+    ensure_distinct_output_path(&in_path, &out_path)?;
+    let mut in_file_full = header_reader.into_inner();
     in_file_full
         .seek(SeekFrom::Start(payload_offset))
         .map_err(|e| format!("Failed to seek payload in reader: {e}"))?;
 
-    let out_file = File::create(&out_path).map_err(|e| {
+    let mut temp_out = create_sibling_temp_file(&out_path)?;
+
+    {
+        let mut reader = ProgressCancelReader::new(
+            BufReader::new(in_file_full.take(payload_len)),
+            job_id.to_string(),
+            payload_len,
+            Arc::clone(cancel_flag),
+            progress_cb,
+            "decrypting",
+        );
+
+        let mut writer = BufWriter::new(temp_out.as_file_mut());
+
+        SyncDecryptor::decrypt(&mut reader, &mut writer, &dek)
+            .map_err(|e| format!("Decryption authentication failed: {e}"))?;
+
+        use std::io::Write;
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush decrypted output: {e}"))?;
+    }
+
+    temp_out.persist(&out_path).map_err(|e| {
         format!(
-            "Failed to create decrypted output file '{}': {e}",
-            out_path.display()
+            "Failed to finalize decrypted output file '{}': {}",
+            out_path.display(),
+            e.error
         )
     })?;
-
-    let mut reader = ProgressCancelReader::new(
-        BufReader::new(in_file_full.take(payload_len)),
-        job_id.to_string(),
-        payload_len,
-        Arc::clone(cancel_flag),
-        progress_cb,
-        "decrypting",
-    );
-
-    let mut writer = BufWriter::new(out_file);
-
-    if let Err(e) = SyncDecryptor::decrypt(&mut reader, &mut writer, &dek) {
-        drop(writer);
-        let _ = std::fs::remove_file(&out_path);
-        return Err(format!("Decryption authentication failed: {e}"));
-    }
 
     let out_len = out_path.metadata().map(|m| m.len()).unwrap_or(0);
 
@@ -1240,21 +1253,108 @@ pub fn get_file_info(path: String) -> Result<crate::types::FileInfoResponse, Str
     })
 }
 
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if !a.exists() || !b.exists() {
+        return false;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ensure_distinct_output_path(input: &Path, output: &Path) -> Result<(), String> {
+    if paths_refer_to_same_file(input, output) {
+        return Err(format!(
+            "Refusing to overwrite input file '{}' in place. Choose a different output path.",
+            input.display()
+        ));
+    }
+    Ok(())
+}
+
+fn create_sibling_temp_file(output: &Path) -> Result<tempfile::NamedTempFile, String> {
+    let dest_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tempfile::NamedTempFile::new_in(dest_parent)
+        .map_err(|e| format!("Failed to create temporary file near '{}': {e}", output.display()))
+}
+
+/// Resolve an untrusted path into an existing, canonical, local filesystem directory.
+///
+/// Defends against arbitrary executable launch (`calc.exe\x`), browser URI launch
+/// (`https://evil.com/x`), and Windows UNC NTLM credential leaks (`\\attacker\share\x`).
+fn resolve_safe_local_folder(raw_path: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+    {
+        return Err("Refusing to open non-local, URI, or network UNC path".into());
+    }
+
+    let canon = std::fs::canonicalize(Path::new(trimmed))
+        .map_err(|e| format!("Path does not exist or cannot be resolved: {e}"))?;
+
+    #[cfg(target_os = "windows")]
+    let canon = {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if rest.len() >= 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+            {
+                PathBuf::from(rest)
+            } else {
+                return Err("Refusing to open UNC or device namespace path".into());
+            }
+        } else if s.starts_with(r"\\") {
+            return Err("Refusing to open UNC network share path".into());
+        } else {
+            canon
+        }
+    };
+
+    let folder = if canon.is_dir() {
+        canon
+    } else {
+        canon
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "Unable to determine containing local folder".to_string())?
+    };
+
+    if !folder.exists() || !folder.is_dir() {
+        return Err("Resolved destination is not an existing local directory".into());
+    }
+
+    Ok(folder)
+}
+
 /// Open containing directory in native file explorer.
 #[tauri::command]
 pub fn open_in_folder(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    let folder = if p.is_dir() {
-        p
-    } else {
-        p.parent().unwrap_or(p)
-    };
+    let folder = resolve_safe_local_folder(&path)?;
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("explorer");
-        cmd.arg(folder);
+        cmd.arg(&folder);
         cmd.creation_flags(0x08000000);
         cmd.spawn()
             .map_err(|e| format!("Failed to open folder: {e}"))?;
@@ -1262,14 +1362,14 @@ pub fn open_in_folder(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(folder)
+            .arg(&folder)
             .spawn()
             .map_err(|e| format!("Failed to open folder: {e}"))?;
     }
     #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open")
-            .arg(folder)
+            .arg(&folder)
             .spawn()
             .map_err(|e| format!("Failed to open folder: {e}"))?;
     }
@@ -1330,4 +1430,51 @@ pub fn open_url(url: String) -> Result<(), String> {
             .map_err(|e| format!("Failed to open URL: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_safe_local_folder_blocks_exec_uri_and_unc() {
+        // Must reject URI schemes, UNC paths, and synthetic executable-as-parent tricks
+        for bad in [
+            "",
+            "https://evil.com/x",
+            "http://example.com/a/b",
+            r"\\attacker\share\file.txt",
+            "//attacker/share/file.txt",
+            r"C:\Windows\System32\calc.exe\nonexistent_child",
+            "/bin/sh/nonexistent_child",
+        ] {
+            assert!(
+                resolve_safe_local_folder(bad).is_err(),
+                "expected unsafe path '{bad}' to be rejected"
+            );
+        }
+
+        // Must accept real local files and return their existing parent directory
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.epkg");
+        std::fs::write(&file, b"ok").unwrap();
+
+        let resolved_from_file = resolve_safe_local_folder(file.to_str().unwrap()).unwrap();
+        assert!(resolved_from_file.is_dir());
+
+        let resolved_from_dir = resolve_safe_local_folder(dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(resolved_from_file, resolved_from_dir);
+    }
+
+    #[test]
+    fn test_ensure_distinct_output_path_rejects_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("important.epkg");
+        std::fs::write(&file, b"precious").unwrap();
+
+        assert!(ensure_distinct_output_path(&file, &file).is_err());
+
+        let other = dir.path().join("important.out");
+        assert!(ensure_distinct_output_path(&file, &other).is_ok());
+    }
 }

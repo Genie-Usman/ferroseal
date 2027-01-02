@@ -7,7 +7,7 @@ use ferroseal_core::crypto::{
 use ferroseal_core::error::{CoreError, Result};
 use ferroseal_core::format::ContainerHeader;
 use ferroseal_core::memory::SecretKey;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use zeroize::Zeroizing;
 
 /// A random-access seekable decrypted reader over an `.epkg` container.
@@ -40,7 +40,9 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
             ));
         }
         let header_len = reader.stream_position()?;
-        let max_frame_len = u64::from(header.chunk_size) + 64;
+        // For uncompressed streams (`CompressionAlgorithm::None`), every non-final chunk has
+        // exact ciphertext length `chunk_size + 16`, and the final chunk has `16..=chunk_size + 16`.
+        let expected_full_ct_len = u64::from(header.chunk_size) + 16;
 
         // 2. Initialize cipher
         let cipher = create_cipher(header.cipher_suite, dek);
@@ -60,7 +62,14 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
             }
             reader.seek(SeekFrom::Start(current_pos))?;
             let mut len_buf = [0u8; 4];
-            if reader.read(&mut len_buf[..1])? == 0 {
+            let first_read = loop {
+                match reader.read(&mut len_buf[..1]) {
+                    Ok(n) => break n,
+                    Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(CoreError::Io(e)),
+                }
+            };
+            if first_read == 0 {
                 break;
             }
             reader
@@ -68,7 +77,7 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
                 .map_err(|_| CoreError::AuthFailure)?;
 
             let chunk_ct_len = u64::from(u32::from_be_bytes(len_buf));
-            if chunk_ct_len < 16 || chunk_ct_len > max_frame_len {
+            if chunk_ct_len < 16 || chunk_ct_len > expected_full_ct_len {
                 return Err(CoreError::CryptoError(
                     "Corrupted or out-of-bounds chunk ciphertext length".into(),
                 ));
@@ -78,6 +87,11 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
                 .ok_or_else(|| CoreError::CryptoError("Chunk offset overflow".into()))?;
             if next_pos > total_stream_len {
                 return Err(CoreError::TruncatedStream);
+            }
+            // Non-final chunks in an uncompressed stream MUST be full `chunk_size` frames;
+            // rejecting short non-final frames prevents forging `total_plaintext_len()`.
+            if next_pos < total_stream_len && chunk_ct_len != expected_full_ct_len {
+                return Err(CoreError::AuthFailure);
             }
             chunk_offsets.push(current_pos);
             plaintext_total_len = plaintext_total_len
@@ -89,6 +103,22 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
         if chunk_offsets.is_empty() {
             return Err(CoreError::TruncatedStream);
         }
+
+        // 4. Cryptographically authenticate stream termination by verifying the FINAL chunk
+        // with `is_final = true`. Rejects truncated streams and forged empty containers up front.
+        let last_idx = chunk_offsets.len() - 1;
+        reader.seek(SeekFrom::Start(chunk_offsets[last_idx]))?;
+        let mut last_len_buf = [0u8; 4];
+        reader.read_exact(&mut last_len_buf)?;
+        let last_ct_len = usize::try_from(u32::from_be_bytes(last_len_buf))
+            .map_err(|_| CoreError::AuthFailure)?;
+        let mut last_ct_buf = Zeroizing::new(vec![0u8; last_ct_len]);
+        reader.read_exact(&mut last_ct_buf)?;
+
+        let last_nonce = derive_chunk_nonce(&header.base_iv, last_idx as u64);
+        let last_aad =
+            ChunkAad::new(header.file_id, header.version, last_idx as u64, true).to_bytes();
+        cipher.decrypt(&last_nonce, &last_aad, &mut last_ct_buf)?;
 
         Ok(Self {
             reader,
@@ -132,11 +162,14 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
         }
 
         let chunk_size = u64::from(self.header.chunk_size);
-        let max_read = (self.plaintext_total_len - offset).min(buf.len() as u64) as usize;
+        let max_read = usize::try_from((self.plaintext_total_len - offset).min(buf.len() as u64))
+            .map_err(|_| CoreError::CryptoError("Read length exceeds platform usize".into()))?;
         let target_slice = &mut buf[..max_read];
 
-        let start_chunk = (offset / chunk_size) as usize;
-        let end_chunk = ((offset + max_read as u64 - 1) / chunk_size) as usize;
+        let start_chunk = usize::try_from(offset / chunk_size)
+            .map_err(|_| CoreError::CryptoError("Chunk index exceeds platform usize".into()))?;
+        let end_chunk = usize::try_from((offset + max_read as u64 - 1) / chunk_size)
+            .map_err(|_| CoreError::CryptoError("Chunk index exceeds platform usize".into()))?;
 
         let mut bytes_written = 0;
 
@@ -194,5 +227,55 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
         }
 
         Ok(bytes_written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferroseal_core::crypto::CipherSuite;
+    use ferroseal_core::stream::SyncEncryptor;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_seekable_reader_rejects_truncated_stream_and_forged_empty_file() {
+        let dek = SecretKey::generate();
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            4 * 1024,
+            dek.as_bytes().to_vec(),
+            [0x11; 16],
+            1024,
+            1,
+            1,
+        );
+        let plaintext = vec![0x42u8; 10 * 1024]; // 3 chunks (4K + 4K + 2K)
+        let mut container = Vec::new();
+        SyncEncryptor::encrypt(
+            &mut Cursor::new(&plaintext),
+            &mut container,
+            &dek,
+            &mut header,
+        )
+        .unwrap();
+
+        // Valid seekable read works
+        let mut reader = SeekableChunkReader::new(Cursor::new(container.clone()), &dek).unwrap();
+        assert_eq!(reader.total_plaintext_len(), plaintext.len() as u64);
+        let mut out = vec![0u8; 16];
+        assert_eq!(reader.read_at(4090, &mut out).unwrap(), 16);
+        assert_eq!(out, vec![0x42u8; 16]);
+
+        // Truncating the final chunk MUST fail immediately in `new()` (FINAL flag auth failure)
+        let final_frame_len = 4 + 2 * 1024 + 16;
+        let truncated = container[..container.len() - final_frame_len].to_vec();
+        assert!(SeekableChunkReader::new(Cursor::new(truncated), &dek).is_err());
+
+        // Forged empty container (valid header + 16-byte garbage tag) MUST fail in `new()`
+        let header_only_len = usize::try_from(reader.header_len()).unwrap();
+        let mut forged_empty = container[..header_only_len].to_vec();
+        forged_empty.extend_from_slice(&16u32.to_be_bytes());
+        forged_empty.extend_from_slice(&[0xDEu8; 16]);
+        assert!(SeekableChunkReader::new(Cursor::new(forged_empty), &dek).is_err());
     }
 }

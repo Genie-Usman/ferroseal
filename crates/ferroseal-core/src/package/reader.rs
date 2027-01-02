@@ -1,7 +1,10 @@
 //! Package archive reader for in-memory virtual module retrieval.
 
 use crate::error::{CoreError, Result};
-use crate::package::manifest::{PackageEntry, PackageManifest, PACKAGE_MAGIC};
+use crate::package::manifest::{
+    validate_package_path, validate_root_name, PackageEntry, PackageManifest, PACKAGE_MAGIC,
+};
+use std::collections::HashSet;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// In-memory parsed virtual package archive.
@@ -50,6 +53,42 @@ impl PackageArchive {
         let manifest: PackageManifest = serde_json::from_slice(manifest_json).map_err(|e| {
             CoreError::InvalidHeader(format!("Corrupted package manifest JSON: {e}"))
         })?;
+
+        validate_root_name(&manifest.root_name)?;
+        let payload_len = buffer.len() - manifest_end;
+        let mut seen_paths = HashSet::with_capacity(manifest.entries.len());
+        for entry in &manifest.entries {
+            validate_package_path(&entry.path)?;
+            if !seen_paths.insert(entry.path.as_str()) {
+                return Err(CoreError::InvalidHeader(format!(
+                    "Duplicate entry path in package manifest: '{}'",
+                    entry.path
+                )));
+            }
+            if !entry.is_dir {
+                let offset = usize::try_from(entry.offset).map_err(|_| {
+                    CoreError::InvalidHeader(format!(
+                        "Entry '{}' offset exceeds platform usize",
+                        entry.path
+                    ))
+                })?;
+                let size = usize::try_from(entry.size).map_err(|_| {
+                    CoreError::InvalidHeader(format!(
+                        "Entry '{}' size exceeds platform usize",
+                        entry.path
+                    ))
+                })?;
+                let end = offset.checked_add(size).ok_or_else(|| {
+                    CoreError::InvalidHeader(format!("Entry '{}' bounds overflow", entry.path))
+                })?;
+                if end > payload_len {
+                    return Err(CoreError::InvalidHeader(format!(
+                        "Entry '{}' bounds exceed archive payload length",
+                        entry.path
+                    )));
+                }
+            }
+        }
 
         Ok(Self {
             manifest,
@@ -142,5 +181,72 @@ impl PackageArchive {
 
         let bytes = self.read_entry(&entry.path)?;
         Ok((entry, is_pkg, bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::manifest::PackageManifest;
+
+    fn raw_archive_with_manifest(manifest: &PackageManifest, payload: &[u8]) -> Vec<u8> {
+        let json = serde_json::to_vec(manifest).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(PACKAGE_MAGIC);
+        out.extend_from_slice(&(u32::try_from(json.len()).unwrap()).to_be_bytes());
+        out.extend_from_slice(&json);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn test_package_archive_rejects_zip_slip_and_duplicate_paths() {
+        for bad_path in [
+            "../evil.py",
+            "pkg/../../etc/passwd",
+            "/etc/passwd",
+            "C:/Windows/evil.dll",
+            "pkg\\evil.py",
+            "pkg/a\0b.py",
+            "pkg/./a.py",
+        ] {
+            let manifest = PackageManifest::new(
+                "pkg",
+                vec![PackageEntry {
+                    path: bad_path.to_string(),
+                    offset: 0,
+                    size: 4,
+                    is_dir: false,
+                    is_package: false,
+                }],
+            );
+            let raw = raw_archive_with_manifest(&manifest, b"test");
+            assert!(
+                PackageArchive::parse(raw).is_err(),
+                "expected Zip-Slip path '{bad_path}' to be rejected"
+            );
+        }
+
+        // Duplicate paths must also be rejected
+        let dup_manifest = PackageManifest::new(
+            "pkg",
+            vec![
+                PackageEntry {
+                    path: "pkg/a.py".into(),
+                    offset: 0,
+                    size: 2,
+                    is_dir: false,
+                    is_package: false,
+                },
+                PackageEntry {
+                    path: "pkg/a.py".into(),
+                    offset: 2,
+                    size: 2,
+                    is_dir: false,
+                    is_package: false,
+                },
+            ],
+        );
+        assert!(PackageArchive::parse(raw_archive_with_manifest(&dup_manifest, b"abcd")).is_err());
     }
 }

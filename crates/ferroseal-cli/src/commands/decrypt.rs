@@ -1,14 +1,16 @@
 //! Decryption command implementation.
 
 use crate::cli::DecryptArgs;
-use crate::commands::{parse_identity_file, unwrap_dek_from_header};
+use crate::commands::{
+    create_sibling_temp_file, ensure_distinct_output, parse_identity_file, unwrap_dek_from_header,
+};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ferroseal_core::format::{find_sfx_trailer, ContainerHeader};
 use ferroseal_core::stream::SyncDecryptor;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs::File;
-use std::io::{stdin, stdout, BufReader, BufWriter, Cursor, IsTerminal, Read, Seek, SeekFrom};
+use std::io::{stdin, stdout, BufReader, BufWriter, Cursor, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Execute the decryption subcommand.
@@ -142,34 +144,38 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                 }
             };
 
-            // Step C: Re-open file and perform authenticated decryption
-            let mut in_file = File::open(in_path)?;
+            ensure_distinct_output(in_path, &resolved_out_path)?;
+
+            // Step C: Rewind already-open handle (avoids reopen TOCTOU) and stream into atomic temp file
+            let mut in_file = reader.into_inner();
             in_file.seek(SeekFrom::Start(payload_offset))?;
             let pb = create_progress_bar(payload_len, quiet_mode || json_mode);
-            let reader = BufReader::new(in_file.take(payload_len));
-            let mut progress_reader = pb.wrap_read(reader);
+            let mut temp_out = create_sibling_temp_file(&resolved_out_path)?;
 
-            let out_file = File::create(&resolved_out_path).with_context(|| {
-                format!(
-                    "Failed to create decrypted output file: {:?}",
-                    resolved_out_path
-                )
-            })?;
-            let mut writer = BufWriter::new(out_file);
-
-            let dec_res = SyncDecryptor::decrypt(&mut progress_reader, &mut writer, &dek);
-            // Drop writer handle before potential cleanup so deletion succeeds on Windows.
-            drop(writer);
-            let (hdr, bytes) = match dec_res {
-                Ok(res) => res,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&resolved_out_path);
-                    return Err(e)
-                        .context("Decryption failed (tampered ciphertext or invalid tag)");
+            let dec_res = {
+                let reader = BufReader::new(in_file.take(payload_len));
+                let mut progress_reader = pb.wrap_read(reader);
+                let mut writer = BufWriter::new(temp_out.as_file_mut());
+                let res = SyncDecryptor::decrypt(&mut progress_reader, &mut writer, &dek);
+                if res.is_ok() {
+                    writer.flush()?;
                 }
+                res
             };
-
             pb.finish_and_clear();
+            let (hdr, bytes) =
+                dec_res.context("Decryption failed (tampered ciphertext or invalid tag)")?;
+
+            temp_out
+                .persist(&resolved_out_path)
+                .map_err(|e| e.error)
+                .with_context(|| {
+                    format!(
+                        "Failed to finalize decrypted output file: {:?}",
+                        resolved_out_path
+                    )
+                })?;
+
             (
                 hdr,
                 bytes,
@@ -191,19 +197,20 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                 shares_opt,
             )?;
 
-            let out_file = File::create(out_path)
-                .with_context(|| format!("Failed to create output file: {:?}", out_path))?;
-            let mut writer = BufWriter::new(out_file);
-
-            let dec_res = SyncDecryptor::decrypt(&mut Cursor::new(&all_data), &mut writer, &dek);
-            drop(writer);
-            let (hdr, bytes) = match dec_res {
-                Ok(res) => res,
-                Err(e) => {
-                    let _ = std::fs::remove_file(out_path);
-                    return Err(e).context("Decryption failed");
+            let mut temp_out = create_sibling_temp_file(out_path)?;
+            let dec_res = {
+                let mut writer = BufWriter::new(temp_out.as_file_mut());
+                let res = SyncDecryptor::decrypt(&mut Cursor::new(&all_data), &mut writer, &dek);
+                if res.is_ok() {
+                    writer.flush()?;
                 }
+                res
             };
+            let (hdr, bytes) = dec_res.context("Decryption failed")?;
+            temp_out
+                .persist(out_path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("Failed to finalize output file: {:?}", out_path))?;
 
             (hdr, bytes, "<stdin>".into(), out_path.display().to_string())
         }

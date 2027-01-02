@@ -56,7 +56,7 @@ secrecy = "0.10"
 subtle = "2.6"
 
 # Pure Rust Cryptographic Primitives
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
 argon2 = { version = "0.5", features = ["std"] }
 sha2 = "0.10"
@@ -65,8 +65,8 @@ rand = "0.8"
 zstd = "0.13"
 
 # Post-Quantum & Hybrid Cryptography
-ml-kem = "0.2"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ml-kem = { version = "0.2", features = ["zeroize"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 
 # OS Keystore & Local Security
 keyring = "3.6"
@@ -120,3 +120,9 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Optional profile for C-ABI cdylib builds so `std::panic::catch_unwind` catches panics
+# across `extern "C"` instead of aborting the host process.
+[profile.release-ffi]
+inherits = "release"
+panic = "unwind"
