@@ -17,7 +17,8 @@ pub(crate) const MAX_ATTEMPTS: u32 = 5;
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
-    let (passphrase_arg, forwarded_args) = parse_passphrase_and_forward_args(&mut args[1..]);
+    let arg_slice = args.get_mut(1..).unwrap_or(&mut []);
+    let (passphrase_arg, forwarded_args) = parse_passphrase_and_forward_args(arg_slice);
 
     // 1. Discover embedded SFX payload in O(1) memory (header only)
     let payload_opt = match SfxPayload::load_from_current_exe() {

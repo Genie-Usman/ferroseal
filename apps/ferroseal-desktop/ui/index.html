@@ -128,7 +128,7 @@
             </div>
           </div>
 
-          <div class="result-box hidden" id="encResult"></div>
+          <div class="result-box hidden" id="encResult" role="status" aria-live="polite"></div>
         </div>
       </section>
 
@@ -180,7 +180,7 @@
             </div>
           </div>
 
-          <div class="result-box hidden" id="decResult"></div>
+          <div class="result-box hidden" id="decResult" role="status" aria-live="polite"></div>
         </div>
       </section>
 
@@ -215,7 +215,7 @@
             <button class="btn primary" id="btnVerify" type="button">Verify Integrity</button>
           </div>
 
-          <div class="result-box hidden" id="verResult"></div>
+          <div class="result-box hidden" id="verResult" role="status" aria-live="polite"></div>
         </div>
       </section>
 
@@ -243,14 +243,19 @@
             </div>
           </div>
 
+          <div class="field">
+            <label for="rotOldPass">Current Passphrase</label>
+            <input id="rotOldPass" type="password" placeholder="Current passphrase" autocomplete="current-password" />
+          </div>
+
           <div class="grid-2">
             <div class="field">
-              <label for="rotOldPass">Current Passphrase</label>
-              <input id="rotOldPass" type="password" placeholder="Current passphrase" autocomplete="off" />
+              <label for="rotNewPass">New Passphrase</label>
+              <input id="rotNewPass" type="password" placeholder="New passphrase" autocomplete="new-password" />
             </div>
             <div class="field">
-              <label for="rotNewPass">New Passphrase</label>
-              <input id="rotNewPass" type="password" placeholder="New passphrase" autocomplete="off" />
+              <label for="rotNewPassConfirm">Confirm New Passphrase</label>
+              <input id="rotNewPassConfirm" type="password" placeholder="Repeat new passphrase" autocomplete="new-password" />
             </div>
           </div>
 
@@ -258,7 +263,7 @@
             <button class="btn primary" id="btnRotate" type="button">Rotate Container Key</button>
           </div>
 
-          <div class="result-box hidden" id="rotResult"></div>
+          <div class="result-box hidden" id="rotResult" role="status" aria-live="polite"></div>
         </div>
       </section>
 
@@ -307,20 +312,20 @@
             <input id="quorumSecretIn" type="text" class="mono" placeholder="64 hex chars (optional)" autocomplete="off" />
           </div>
 
-          <div class="actions" style="margin-top: 8px;">
+          <div class="actions mt-sm">
             <button class="btn primary" id="btnQuorumSplit" type="button">Split into Shares</button>
           </div>
 
-          <div class="field" style="margin-top: 16px;">
+          <div class="field mt-md">
             <label for="quorumSharesOut">Armored Recovery Shares (paste M shares below to reconstruct)</label>
             <textarea id="quorumSharesOut" placeholder="One armored share per line..."></textarea>
           </div>
 
-          <div class="actions" style="margin-top: 8px;">
+          <div class="actions mt-sm">
             <button class="btn secondary" id="btnQuorumReconstruct" type="button">Reconstruct Secret from Shares</button>
           </div>
 
-          <div class="result-box hidden" id="quorumResult"></div>
+          <div class="result-box hidden" id="quorumResult" role="status" aria-live="polite"></div>
         </div>
       </section>
 
@@ -332,12 +337,12 @@
         </div>
 
         <div class="card">
-          <div class="actions" style="margin-top: 0;">
+          <div class="actions mt-0">
             <button class="btn primary" id="btnGenPqKeys" type="button">Generate Post-Quantum Keypair (ML-KEM-768)</button>
             <button class="btn secondary" id="btnGenKeys" type="button">Generate Classical X25519 Keypair</button>
           </div>
 
-          <div class="field" style="margin-top: 18px;">
+          <div class="field mt-lg">
             <label for="keyPublic">Public Key (safe to share)</label>
             <div class="input-row">
               <input id="keyPublic" type="text" class="mono" readonly placeholder="Click Generate New Keypair..." />
@@ -353,7 +358,7 @@
             </div>
           </div>
 
-          <div class="result-box hidden" id="keyResult"></div>
+          <div class="result-box hidden" id="keyResult" role="status" aria-live="polite"></div>
         </div>
       </section>
     </main>

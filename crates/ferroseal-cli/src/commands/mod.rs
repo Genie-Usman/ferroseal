@@ -98,6 +98,7 @@ pub fn wrap_recipient_slot(dek: &SecretKey, recipient: &ParsedRecipient) -> Resu
 
 /// Parse an identity file containing either a Hybrid PQ (`epkg-pq-sec:`) or X25519 (`epkg-sec:`) secret key.
 pub fn parse_identity_file(path: &Path) -> Result<ParsedIdentity> {
+    warn_if_insecure_secret_file(path);
     let content = Zeroizing::new(
         std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read identity file: {:?}", path))?,
@@ -153,6 +154,52 @@ pub fn ensure_distinct_output(input: &Path, output: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Warn on stderr if a Unix secret file (keyfile or identity) is readable by group or others.
+pub fn warn_if_insecure_secret_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                eprintln!(
+                    "Warning: secret file '{}' has permissive mode {:04o}; recommend `chmod 600`",
+                    path.display(),
+                    mode
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Create or truncate a secret output file with owner-only `0600` permissions on Unix
+/// (including tightening permissions via `fchmod` if the destination file already existed).
+pub fn create_secret_file(path: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("Failed to create secret file: {:?}", path))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to enforce 0600 permissions on {:?}", path))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(path)
+            .with_context(|| format!("Failed to create secret file: {:?}", path))
+    }
 }
 
 /// Create a sibling temporary file in the same directory as `output` for atomic replacement.

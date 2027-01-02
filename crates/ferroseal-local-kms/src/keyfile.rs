@@ -60,38 +60,63 @@ impl KeyfileProvider {
         })
     }
 
-    /// Load an existing 256-bit keyfile with strict permission checks (§6.2).
+    /// Load an existing 256-bit keyfile with strict permission and exact-length checks (§6.2).
+    ///
+    /// Inspects metadata directly on the opened file handle (`fstat`) to eliminate TOCTOU races,
+    /// and strictly rejects files whose size is not exactly 32 bytes.
     ///
     /// # Errors
-    /// Returns `CoreError::CryptoError` if permissions are insecure or file length is invalid.
+    /// Returns `CoreError::CryptoError` if permissions are insecure or file length is not 32 bytes.
     pub fn load(path: impl AsRef<Path>, enforce_permissions: bool) -> Result<Self> {
         let path_ref = path.as_ref();
+        let mut file = File::open(path_ref)?;
+        let metadata = file.metadata()?;
 
-        if enforce_permissions {
-            Self::validate_permissions(path_ref)?;
+        if !metadata.is_file() {
+            return Err(CoreError::CryptoError(
+                "Keyfile path must refer to a regular file".into(),
+            ));
         }
 
-        let mut file = File::open(path_ref)?;
-        let mut key_bytes = [0u8; 32];
-        file.read_exact(&mut key_bytes).map_err(|_| {
+        if enforce_permissions {
+            Self::validate_metadata_permissions(&metadata)?;
+        }
+
+        if metadata.len() != 32 {
+            return Err(CoreError::CryptoError(format!(
+                "Keyfile must contain exactly 32 bytes (256-bit key), found {} bytes",
+                metadata.len()
+            )));
+        }
+
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        file.read_exact(&mut *key_bytes).map_err(|_| {
             CoreError::CryptoError("Keyfile must contain exactly 32 bytes (256-bit key)".into())
         })?;
+        // Verify EOF so a growing file cannot silently truncate past 32 bytes
+        let mut extra = [0u8; 1];
+        if file.read(&mut extra)? != 0 {
+            return Err(CoreError::CryptoError(
+                "Keyfile must contain exactly 32 bytes (256-bit key)".into(),
+            ));
+        }
 
         Ok(Self {
             path: path_ref.to_path_buf(),
-            kek: SecretKey::new(key_bytes),
+            kek: SecretKey::new(*key_bytes),
         })
     }
 
-    /// Validate that the keyfile has restrictive owner-only permissions.
-    ///
-    /// # Errors
-    /// Returns `CoreError::CryptoError` if keyfile permissions allow group or others access.
-    pub fn validate_permissions(path: &Path) -> Result<()> {
+    fn validate_metadata_permissions(metadata: &std::fs::Metadata) -> Result<()> {
+        if !metadata.is_file() {
+            return Err(CoreError::CryptoError(
+                "Keyfile path must refer to a regular file".into(),
+            ));
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let metadata = std::fs::metadata(path)?;
             let mode = metadata.mode();
             // Check that group (0o070) and others (0o007) have no permissions
             if (mode & 0o077) != 0 {
@@ -102,15 +127,16 @@ impl KeyfileProvider {
             }
         }
 
-        #[cfg(not(unix))]
-        {
-            let metadata = std::fs::metadata(path)?;
-            if metadata.is_dir() {
-                return Err(CoreError::CryptoError("Keyfile path is a directory".into()));
-            }
-        }
-
         Ok(())
+    }
+
+    /// Validate that the keyfile has restrictive owner-only permissions.
+    ///
+    /// # Errors
+    /// Returns `CoreError::CryptoError` if keyfile permissions allow group or others access.
+    pub fn validate_permissions(path: &Path) -> Result<()> {
+        let metadata = std::fs::metadata(path)?;
+        Self::validate_metadata_permissions(&metadata)
     }
 
     /// Return a reference to the loaded KEK.
@@ -203,5 +229,14 @@ mod tests {
         let unwrapped = loaded.unwrap_key(&wrapped1).unwrap();
         assert_eq!(dek, unwrapped);
         assert_eq!(dek, loaded.unwrap_key(&wrapped2).unwrap());
+
+        // Keyfiles larger or smaller than 32 bytes must be rejected (no silent truncation)
+        let oversize = dir.path().join("oversize.key");
+        std::fs::write(&oversize, [0x11u8; 64]).unwrap();
+        assert!(KeyfileProvider::load(&oversize, false).is_err());
+
+        let undersize = dir.path().join("undersize.key");
+        std::fs::write(&undersize, [0x11u8; 16]).unwrap();
+        assert!(KeyfileProvider::load(&undersize, false).is_err());
     }
 }

@@ -333,3 +333,143 @@ fn test_cli_key_rotation() {
     let decrypted = std::fs::read(&dec_path).unwrap();
     assert_eq!(decrypted, payload);
 }
+
+#[test]
+fn test_cli_pack_module_output_flag_and_pack_help() {
+    let dir = tempdir().unwrap();
+    let mod_dir = dir.path().join("my_pkg");
+    create_dir_all(&mod_dir).unwrap();
+    std::fs::write(mod_dir.join("__init__.py"), b"VALUE = 42\n").unwrap();
+    let out_path = dir.path().join("my_pkg_flag.epkg");
+
+    Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args([
+            "pack-module",
+            mod_dir.to_str().unwrap(),
+            "--output",
+            out_path.to_str().unwrap(),
+            "--passphrase",
+            "PackModPass123!",
+            "--kdf-memory-kib",
+            "1024",
+            "--kdf-iterations",
+            "1",
+            "--kdf-parallelism",
+            "1",
+        ])
+        .assert()
+        .success();
+
+    assert!(out_path.exists());
+
+    Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args(["pack", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--output"));
+}
+
+#[test]
+fn test_cli_stdin_stdout_json_routes_metadata_to_stderr() {
+    let original = b"Streaming binary stdout with JSON metadata on stderr!";
+
+    let enc_out = Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args([
+            "encrypt",
+            "--passphrase",
+            "JsonPipePass123!",
+            "--json",
+            "--kdf-memory-kib",
+            "1024",
+            "--kdf-iterations",
+            "1",
+            "--kdf-parallelism",
+            "1",
+        ])
+        .write_stdin(original.as_slice())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    assert!(enc_out.stdout.starts_with(b"EPKG"));
+    let enc_json: serde_json::Value = serde_json::from_slice(&enc_out.stderr).unwrap();
+    assert_eq!(enc_json["status"], "success");
+
+    let dec_out = Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args(["decrypt", "--passphrase", "JsonPipePass123!", "--json"])
+        .write_stdin(enc_out.stdout.as_slice())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    assert_eq!(dec_out.stdout, original);
+    let dec_json: serde_json::Value = serde_json::from_slice(&dec_out.stderr).unwrap();
+    assert_eq!(dec_json["status"], "success");
+}
+
+#[test]
+fn test_cli_quorum_quiet_requires_out_dir_and_json_emits_shares() {
+    let dir = tempdir().unwrap();
+    let plain = dir.path().join("q.txt");
+    let enc1 = dir.path().join("q1.epkg");
+    let enc2 = dir.path().join("q2.epkg");
+    std::fs::write(&plain, b"quorum output safety check").unwrap();
+
+    // --create-quorum + --quiet without --quorum-out-dir must fail loudly
+    Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args([
+            "encrypt",
+            plain.to_str().unwrap(),
+            enc1.to_str().unwrap(),
+            "--passphrase",
+            "QuorumGuard123!",
+            "--create-quorum",
+            "2:3",
+            "--quiet",
+            "--kdf-memory-kib",
+            "1024",
+            "--kdf-iterations",
+            "1",
+            "--kdf-parallelism",
+            "1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("quorum-out-dir"));
+
+    // --create-quorum + --json without --quorum-out-dir emits quorum_shares in JSON
+    let out = Command::cargo_bin("ferroseal")
+        .unwrap()
+        .args([
+            "encrypt",
+            plain.to_str().unwrap(),
+            enc2.to_str().unwrap(),
+            "--passphrase",
+            "QuorumGuard123!",
+            "--create-quorum",
+            "2:3",
+            "--json",
+            "--kdf-memory-kib",
+            "1024",
+            "--kdf-iterations",
+            "1",
+            "--kdf-parallelism",
+            "1",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let val: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let shares = val["quorum_shares"].as_array().unwrap();
+    assert_eq!(shares.len(), 3);
+}

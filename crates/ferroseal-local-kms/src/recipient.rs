@@ -26,6 +26,12 @@ const X25519_SLOT_INFO: &[u8] = b"epkg-x25519-slot-kek-v1";
 pub(crate) const LEGACY_PASSPHRASE_SLOT_NONCE: [u8; 12] = [0xAA; 12];
 pub(crate) const PASSPHRASE_SLOT_AAD: &[u8] = b"epkg-slot-passphrase-v3";
 
+/// Maximum number of passphrase recipient slots attempted per decrypt call (anti-DoS cap).
+const MAX_PASSPHRASE_SLOTS_PER_HEADER: usize = 8;
+/// Maximum cumulative Argon2id work (`sum(memory_kib * iterations)`) across all slots in one decrypt attempt.
+const MAX_CUMULATIVE_ARGON2_WORK: u64 =
+    (crate::argon::MAX_SECURITY_MEMORY_KIB as u64) * (crate::argon::MAX_SECURITY_ITERATIONS as u64);
+
 /// Encode an X25519 public key as a formatted string `epkg-pub:<hex>`.
 #[must_use]
 pub fn format_public_key(pk: &[u8; 32]) -> String {
@@ -250,16 +256,8 @@ impl MultiRecipientEnvelope {
         })
     }
 
-    /// Unwrap a passphrase `RecipientSlot` using Argon2id.
-    ///
-    /// # Errors
-    /// Returns `CoreError::AuthFailure` on incorrect passphrase or slot tampering.
-    pub fn unwrap_passphrase(slot: &RecipientSlot, passphrase: &str) -> Result<SecretKey> {
-        if slot.slot_type != SlotType::Passphrase {
-            return Err(CoreError::AuthFailure);
-        }
-
-        let (memory_kib, iterations, parallelism) = if slot.extra_params.len() >= 12 {
+    fn extract_slot_kdf_params(slot: &RecipientSlot) -> (u32, u32, u32) {
+        if slot.extra_params.len() >= 12 {
             let mut m_bytes = [0u8; 4];
             let mut i_bytes = [0u8; 4];
             let mut p_bytes = [0u8; 4];
@@ -273,7 +271,19 @@ impl MultiRecipientEnvelope {
             )
         } else {
             (64 * 1024, 3, 4)
-        };
+        }
+    }
+
+    /// Unwrap a passphrase `RecipientSlot` using Argon2id.
+    ///
+    /// # Errors
+    /// Returns `CoreError::AuthFailure` on incorrect passphrase or slot tampering.
+    pub fn unwrap_passphrase(slot: &RecipientSlot, passphrase: &str) -> Result<SecretKey> {
+        if slot.slot_type != SlotType::Passphrase {
+            return Err(CoreError::AuthFailure);
+        }
+
+        let (memory_kib, iterations, parallelism) = Self::extract_slot_kdf_params(slot);
 
         let kek = PassphraseProvider::derive_kek(
             passphrase,
@@ -290,8 +300,11 @@ impl MultiRecipientEnvelope {
 
     /// Automatically search all slots in a container header and unwrap the DEK using the first matching key material.
     ///
+    /// Enforces a strict cap on passphrase slots and cumulative Argon2id work per attempt to
+    /// defend against multi-slot Argon2id CPU/memory amplification `DoS` before Header-MAC verification.
+    ///
     /// # Errors
-    /// Returns `CoreError::AuthFailure` if no slot could be unlocked.
+    /// Returns `CoreError::AuthFailure` if no slot could be unlocked or KDF budget is exceeded.
     pub fn unwrap_from_header(
         header: &ContainerHeader,
         passphrase: Option<&str>,
@@ -316,11 +329,28 @@ impl MultiRecipientEnvelope {
             }
         }
 
-        // 3. Try Passphrase across all Passphrase slots
+        // 3. Try Passphrase across Passphrase slots (bounded by slot count & cumulative KDF work budget)
         if let Some(pass) = passphrase {
             let mut tried_legacy_pair = false;
+            let mut attempted_slots = 0usize;
+            let mut cumulative_work: u64 = 0;
+
             for slot in &header.recipients {
                 if slot.slot_type == SlotType::Passphrase {
+                    if attempted_slots >= MAX_PASSPHRASE_SLOTS_PER_HEADER {
+                        return Err(CoreError::AuthFailure);
+                    }
+                    let (mem, iter, par) = Self::extract_slot_kdf_params(slot);
+                    if PassphraseProvider::validate_kdf_params(mem, iter, par).is_err() {
+                        continue;
+                    }
+                    let slot_work = u64::from(mem).saturating_mul(u64::from(iter));
+                    cumulative_work = cumulative_work.saturating_add(slot_work);
+                    if cumulative_work > MAX_CUMULATIVE_ARGON2_WORK {
+                        return Err(CoreError::AuthFailure);
+                    }
+                    attempted_slots += 1;
+
                     if slot.kdf_salt == header.kdf_salt && slot.wrapped_dek == header.wrapped_dek {
                         tried_legacy_pair = true;
                     }
@@ -330,17 +360,30 @@ impl MultiRecipientEnvelope {
                 }
             }
 
-            // Fallback for legacy single-slot container (skip if empty or already attempted above)
-            if !header.wrapped_dek.is_empty() && !tried_legacy_pair {
-                if let Ok(legacy_provider) = crate::argon::PassphraseProvider::new(
-                    pass,
-                    header.kdf_salt,
+            // Fallback for legacy single-slot container (skip if empty, already attempted, or over budget)
+            if !header.wrapped_dek.is_empty()
+                && !tried_legacy_pair
+                && attempted_slots < MAX_PASSPHRASE_SLOTS_PER_HEADER
+                && PassphraseProvider::validate_kdf_params(
                     header.kdf_memory_kib,
                     header.kdf_iterations,
                     header.kdf_parallelism,
-                ) {
-                    if let Ok(dek) = legacy_provider.unwrap_key(&header.wrapped_dek) {
-                        return Ok(dek);
+                )
+                .is_ok()
+            {
+                let legacy_work = u64::from(header.kdf_memory_kib)
+                    .saturating_mul(u64::from(header.kdf_iterations));
+                if cumulative_work.saturating_add(legacy_work) <= MAX_CUMULATIVE_ARGON2_WORK {
+                    if let Ok(legacy_provider) = crate::argon::PassphraseProvider::new(
+                        pass,
+                        header.kdf_salt,
+                        header.kdf_memory_kib,
+                        header.kdf_iterations,
+                        header.kdf_parallelism,
+                    ) {
+                        if let Ok(dek) = legacy_provider.unwrap_key(&header.wrapped_dek) {
+                            return Ok(dek);
+                        }
                     }
                 }
             }
@@ -435,5 +478,38 @@ mod tests {
         let eve_err =
             MultiRecipientEnvelope::unwrap_from_header(&header, None, Some(&eve_sk), None);
         assert!(eve_err.is_err());
+    }
+
+    #[test]
+    fn test_passphrase_slot_cap_limits_argon2_amplification() {
+        let dek = SecretKey::generate();
+        let mut slots = Vec::new();
+        // 8 decoy slots with wrong passphrases followed by 1 valid slot at index 8 (9th slot)
+        for i in 0..MAX_PASSPHRASE_SLOTS_PER_HEADER {
+            slots.push(
+                MultiRecipientEnvelope::wrap_for_passphrase(&dek, &format!("decoy-{i}"), 64, 1, 1)
+                    .unwrap(),
+            );
+        }
+        slots.push(
+            MultiRecipientEnvelope::wrap_for_passphrase(&dek, "real-pass", 64, 1, 1).unwrap(),
+        );
+
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            64 * 1024,
+            Vec::new(),
+            [0u8; 16],
+            64,
+            1,
+            1,
+        );
+        header.set_recipients(slots);
+
+        // 9th slot must not be evaluated once MAX_PASSPHRASE_SLOTS_PER_HEADER is reached
+        assert!(
+            MultiRecipientEnvelope::unwrap_from_header(&header, Some("real-pass"), None, None)
+                .is_err()
+        );
     }
 }

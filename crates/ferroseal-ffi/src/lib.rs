@@ -496,7 +496,10 @@ pub unsafe extern "C" fn epkg_encrypt_file(
         }
 
         if let Err(e) = temp_file.persist(out_path_ref) {
-            set_last_error(format!("Failed to finalize output file '{out_str}': {}", e.error));
+            set_last_error(format!(
+                "Failed to finalize output file '{out_str}': {}",
+                e.error
+            ));
             return EpkgErrorCode::ErrIo;
         }
 
@@ -730,11 +733,11 @@ pub unsafe extern "C" fn epkg_rotate_file(
             };
             let mut reader = BufReader::new(in_file);
             let mut writer = BufWriter::new(temp_file.as_file_mut());
-            let old_kms: &dyn ferroseal_local_kms::KmsProvider =
-                match dynamic_old_provider.as_ref() {
-                    Some(p) => p,
-                    None => &*(*old_provider).inner,
-                };
+            let old_kms: &dyn ferroseal_local_kms::KmsProvider = match dynamic_old_provider.as_ref()
+            {
+                Some(p) => p,
+                None => &*(*old_provider).inner,
+            };
             let new_kms = &*(*new_provider).inner;
             let res = ContainerRotator::rotate(&mut reader, &mut writer, old_kms, new_kms);
             if res.is_ok() {

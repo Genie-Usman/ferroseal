@@ -966,15 +966,19 @@ mod tests {
         smuggled_body.extend_from_slice(&[0x9A, 0x06, 0x04, b'E', b'V', b'I', b'L']);
         let mut smuggled_wire = Vec::new();
         smuggled_wire.extend_from_slice(&valid_bytes[..6]);
-        smuggled_wire.extend_from_slice(&(u32::try_from(smuggled_body.len()).unwrap()).to_be_bytes());
+        smuggled_wire
+            .extend_from_slice(&(u32::try_from(smuggled_body.len()).unwrap()).to_be_bytes());
         smuggled_wire.extend_from_slice(&smuggled_body);
 
         // Must fail BOTH with and without MAC verification
-        assert!(ContainerHeader::read_from(&mut std::io::Cursor::new(&smuggled_wire), None).is_err());
         assert!(
-            ContainerHeader::read_from(&mut std::io::Cursor::new(&smuggled_wire), Some(&mac_key))
-                .is_err()
+            ContainerHeader::read_from(&mut std::io::Cursor::new(&smuggled_wire), None).is_err()
         );
+        assert!(ContainerHeader::read_from(
+            &mut std::io::Cursor::new(&smuggled_wire),
+            Some(&mac_key)
+        )
+        .is_err());
 
         // 2. Inject a duplicate custom_metadata key ("env" = "staging")
         let mut dup_proto = EpkgHeaderProto::decode_from_slice(&valid_bytes[10..]).unwrap();

@@ -275,7 +275,8 @@ pub fn execute_encryption_core_with_resources(
             },
         );
 
-        let mut writer = BufWriter::with_capacity(req.chunk_size as usize + 16, temp_out.as_file_mut());
+        let mut writer =
+            BufWriter::with_capacity(req.chunk_size as usize + 16, temp_out.as_file_mut());
 
         // If packing SFX, write the canonical stub executable first
         if let Some(ref stub_bytes) = stub_bytes_opt {
@@ -293,10 +294,17 @@ pub fn execute_encryption_core_with_resources(
         let enc_result = if req.threads == Some(1) {
             SyncEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header)
         } else {
-            ParallelStreamEncryptor::encrypt(&mut reader, &mut writer, &dek, &mut header, parallel_cfg)
+            ParallelStreamEncryptor::encrypt(
+                &mut reader,
+                &mut writer,
+                &dek,
+                &mut header,
+                parallel_cfg,
+            )
         };
 
-        let bytes_encrypted = enc_result.map_err(|e| format!("Encryption streaming failed: {e}"))?;
+        let bytes_encrypted =
+            enc_result.map_err(|e| format!("Encryption streaming failed: {e}"))?;
 
         // If packing SFX, append the 64-byte SFX trailer
         if let Some(ref stub_bytes) = stub_bytes_opt {
@@ -558,14 +566,10 @@ pub fn execute_decryption_core(
             } else {
                 PathBuf::from(format!("decrypted_{resolved_name}"))
             }
+        } else if let Some(stripped) = in_path.to_str().and_then(|s| s.strip_suffix(".epkg")) {
+            PathBuf::from(stripped)
         } else {
-            let mut p = in_path.clone();
-            if p.extension().is_some_and(|ext| ext == "epkg") {
-                p.set_extension("decrypted");
-            } else {
-                p.set_extension("dec");
-            }
-            p
+            PathBuf::from(format!("{}.dec", in_path.display()))
         }
     });
 
@@ -911,20 +915,43 @@ pub fn execute_rotation_core(req: RotateRequest) -> Result<RotateSummary, String
             .map_err(|e| format!("Failed to parse container header: {e}"))?
     };
 
+    let kdf_salt = if !unverified_header.wrapped_dek.is_empty() {
+        unverified_header.kdf_salt
+    } else if let Some(slot) = unverified_header
+        .recipients
+        .iter()
+        .find(|s| s.slot_type == SlotType::Passphrase)
+    {
+        slot.kdf_salt
+    } else {
+        unverified_header.kdf_salt
+    };
+
     let old_provider = PassphraseProvider::new(
         &req.old_passphrase,
-        unverified_header.kdf_salt,
+        kdf_salt,
         unverified_header.kdf_memory_kib,
         unverified_header.kdf_iterations,
         unverified_header.kdf_parallelism,
     )
     .map_err(|e| format!("Failed to derive current KEK: {e}"))?;
 
+    // Enforce minimum KDF security floor while preserving stronger container settings
+    let new_mem_kib = unverified_header
+        .kdf_memory_kib
+        .max(ferroseal_local_kms::argon::DEFAULT_MEMORY_KIB);
+    let new_iters = unverified_header
+        .kdf_iterations
+        .max(ferroseal_local_kms::argon::DEFAULT_ITERATIONS);
+    let new_par = unverified_header
+        .kdf_parallelism
+        .max(ferroseal_local_kms::argon::DEFAULT_PARALLELISM);
+
     let new_provider = PassphraseProvider::new_with_fresh_salt(
         &req.new_passphrase,
-        unverified_header.kdf_memory_kib,
-        unverified_header.kdf_iterations,
-        unverified_header.kdf_parallelism,
+        new_mem_kib,
+        new_iters,
+        new_par,
     )
     .map_err(|e| format!("Failed to derive new KEK: {e}"))?;
 
@@ -1289,8 +1316,12 @@ fn create_sibling_temp_file(output: &Path) -> Result<tempfile::NamedTempFile, St
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    tempfile::NamedTempFile::new_in(dest_parent)
-        .map_err(|e| format!("Failed to create temporary file near '{}': {e}", output.display()))
+    tempfile::NamedTempFile::new_in(dest_parent).map_err(|e| {
+        format!(
+            "Failed to create temporary file near '{}': {e}",
+            output.display()
+        )
+    })
 }
 
 /// Resolve an untrusted path into an existing, canonical, local filesystem directory.
@@ -1383,53 +1414,17 @@ pub fn is_portable_mode() -> bool {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(name) = exe.file_name() {
             let name_str = name.to_string_lossy().to_lowercase();
-            if name_str.contains("portable") || name_str.contains("ferroseal") {
+            if name_str.contains("portable") {
                 return true;
             }
         }
         if let Some(parent) = exe.parent() {
-            if parent.join("README.txt").exists() {
+            if parent.join("portable.flag").exists() || parent.join("README.txt").exists() {
                 return true;
             }
         }
     }
     std::env::var("EPKG_PORTABLE").is_ok()
-}
-
-/// Open an external HTTP(S) URL in the user's default browser without any console window flash.
-#[tauri::command]
-pub fn open_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("Only valid http:// or https:// URLs may be opened".into());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("explorer");
-        cmd.arg(trimmed);
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        cmd.spawn()
-            .map_err(|e| format!("Failed to open URL: {e}"))?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {e}"))?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {e}"))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; worker-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <title>FerroSeal — Post-Quantum File Encryption in WebAssembly</title>
   <meta name="description" content="Encrypt, decrypt, inspect, and verify post-quantum ML-KEM-768 .epkg containers 100% client-side in your browser using Rust and WebAssembly." />
   <link rel="icon" type="image/png" href="./icon.png" />
@@ -38,10 +39,10 @@
       <section class="hero">
         <h1>Try Post-Quantum <code>.epkg</code> Encryption — Zero Server, Zero Upload</h1>
         <p>
-          Compiled directly from Rust (<code>ferroseal-wasm</code>) to WebAssembly. Encrypt with
-          <code>AES-256-GCM</code> / <code>ChaCha20-Poly1305</code>, hybrid <code>X25519 + ML-KEM-768</code>
-          (NIST FIPS 203), and Shamir <code>M-of-N</code> recovery shares. Files produced here are
-          100% compatible with the native <code>ferroseal</code> CLI and Desktop app.
+          Compiled directly from Rust (<code>ferroseal-wasm</code>) to WebAssembly and executed in a dedicated
+          Web Worker. Encrypt with <code>AES-256-GCM</code> / <code>ChaCha20-Poly1305</code>, hybrid
+          <code>X25519 + ML-KEM-768</code> (NIST FIPS 203), and Shamir <code>M-of-N</code> recovery shares.
+          Full wire compatibility with the native <code>ferroseal</code> CLI and Desktop app (including pure-Rust Zstd decoding).
         </p>
       </section>
 
@@ -65,6 +66,9 @@
               <span class="muted" id="encFileInfo">Or type plaintext below if no file is selected</span>
             </label>
           </div>
+          <div class="actions">
+            <button class="btn secondary hidden" id="btnClearEncFile" type="button">Clear Selected File</button>
+          </div>
 
           <div class="field">
             <label for="encText">Plaintext Message (used if no file is selected)</label>
@@ -77,17 +81,23 @@
               <input id="encPass" type="password" autocomplete="new-password" placeholder="Optional if using a recipient public key" />
             </div>
             <div class="field">
+              <label for="encPassConfirm">Confirm Passphrase</label>
+              <input id="encPassConfirm" type="password" autocomplete="new-password" placeholder="Repeat passphrase to verify" />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
               <label for="encCipher">AEAD Cipher Suite</label>
               <select id="encCipher">
                 <option value="aes256gcm" selected>AES-256-GCM</option>
                 <option value="chacha20poly1305">ChaCha20-Poly1305</option>
               </select>
             </div>
-          </div>
-
-          <div class="field">
-            <label for="encRecipient">Recipient Public Key (optional — <code>epkg-pq-pub:…</code> or <code>epkg-pub:…</code>)</label>
-            <input id="encRecipient" type="text" class="mono" placeholder="Paste Hybrid ML-KEM-768 or X25519 public key (comma-separated for multiple)" />
+            <div class="field">
+              <label for="encRecipient">Recipient Public Key (optional — <code>epkg-pq-pub:…</code> or <code>epkg-pub:…</code>)</label>
+              <input id="encRecipient" type="text" class="mono" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Hybrid ML-KEM-768 or X25519 key (comma-separated)" />
+            </div>
           </div>
 
           <div class="actions">
@@ -107,8 +117,11 @@
             <input type="file" id="decFile" class="sr-only" accept=".epkg,application/octet-stream" />
             <label for="decFile" class="dropzone-label">
               <strong>Select an <code>.epkg</code> container</strong> or drag &amp; drop here
-              <span class="muted" id="decFileInfo">Decrypted entirely inside browser memory</span>
+              <span class="muted" id="decFileInfo">Supports both uncompressed and Zstd-compressed containers</span>
             </label>
+          </div>
+          <div class="actions">
+            <button class="btn secondary hidden" id="btnClearDecFile" type="button">Clear Selected File</button>
           </div>
 
           <div class="grid-2">
@@ -118,8 +131,13 @@
             </div>
             <div class="field">
               <label for="decSecret">Or Recipient Secret Key</label>
-              <input id="decSecret" type="password" autocomplete="off" class="mono" placeholder="epkg-pq-sec:… or epkg-sec:…" />
+              <input id="decSecret" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" class="mono" placeholder="epkg-pq-sec:… or epkg-sec:…" />
             </div>
+          </div>
+
+          <div class="field">
+            <label for="decShares">Or Shamir Quorum Recovery Shares (optional, one armored share per line)</label>
+            <textarea id="decShares" class="mono" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Paste M armored recovery shares to unlock a break-glass container…"></textarea>
           </div>
 
           <div class="actions">
@@ -139,8 +157,11 @@
             <input type="file" id="inspFile" class="sr-only" accept=".epkg,application/octet-stream" />
             <label for="inspFile" class="dropzone-label">
               <strong>Select an <code>.epkg</code> container</strong> to inspect its Protobuf header
-              <span class="muted" id="inspFileInfo">Header inspection requires no key</span>
+              <span class="muted" id="inspFileInfo">Reads only the first 64 KiB header (instant even for multi-GB files)</span>
             </label>
+          </div>
+          <div class="actions">
+            <button class="btn secondary hidden" id="btnClearInspFile" type="button">Clear Selected File</button>
           </div>
 
           <div class="result hidden" id="inspHeaderOut" role="status" aria-live="polite"></div>
@@ -154,8 +175,13 @@
             </div>
             <div class="field">
               <label for="verSecret">Or Recipient Secret Key</label>
-              <input id="verSecret" type="password" autocomplete="off" class="mono" placeholder="epkg-pq-sec:… or epkg-sec:…" />
+              <input id="verSecret" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" class="mono" placeholder="epkg-pq-sec:… or epkg-sec:…" />
             </div>
+          </div>
+
+          <div class="field">
+            <label for="verShares">Or Shamir Quorum Recovery Shares (optional, one per line)</label>
+            <textarea id="verShares" class="mono" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Paste M armored recovery shares…"></textarea>
           </div>
 
           <div class="actions">
@@ -205,18 +231,18 @@
 
           <div class="grid-2">
             <div class="field">
-              <label for="quorumM">Threshold (M required)</label>
+              <label for="quorumM">Threshold (M required, 2–255)</label>
               <input id="quorumM" type="number" min="2" max="255" value="3" />
             </div>
             <div class="field">
-              <label for="quorumN">Total Shares (N minted)</label>
+              <label for="quorumN">Total Shares (N minted, M–255)</label>
               <input id="quorumN" type="number" min="2" max="255" value="5" />
             </div>
           </div>
 
           <div class="field">
             <label for="quorumSecret">Optional 32-Byte Hex Secret (blank = random)</label>
-            <input id="quorumSecret" type="text" class="mono" placeholder="64 hex chars (optional)" />
+            <input id="quorumSecret" type="text" class="mono" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="64 hex chars (optional)" />
           </div>
 
           <div class="actions">
@@ -225,7 +251,7 @@
 
           <div class="field">
             <label for="quorumShares">Armored Recovery Shares (one per line)</label>
-            <textarea id="quorumShares" class="mono" placeholder="Generated shares appear here — paste any M shares to reconstruct…"></textarea>
+            <textarea id="quorumShares" class="mono" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Generated shares appear here — paste any M shares to reconstruct…"></textarea>
           </div>
 
           <div class="actions">
@@ -240,17 +266,17 @@
         <details name="playground-info">
           <summary>How is this 100% client-side?</summary>
           <p>
-            This page is a static site with zero backend APIs. All cryptography executes inside your browser tab
-            via WebAssembly compiled directly from the open-source <code>ferroseal-wasm</code> Rust crate.
-            Open DevTools → Network while encrypting to verify zero bytes leave your device.
+            This page is a static site with zero backend APIs and a strict Content Security Policy. All cryptography
+            executes inside a dedicated browser Web Worker via WebAssembly compiled directly from the open-source
+            <code>ferroseal-wasm</code> Rust crate. Open DevTools → Network while encrypting to verify zero bytes leave your device.
           </p>
         </details>
         <details name="playground-info">
           <summary>CLI &amp; Desktop Interoperability</summary>
           <p>
             Containers encrypted here use the exact <code>.epkg</code> v3 wire specification and decrypt cleanly
-            with <code>ferroseal decrypt</code> (CLI) or the FerroSeal Desktop app. Note that WASM builds omit
-            C Zstd compression, so containers created here use uncompressed AEAD chunks (fully readable everywhere).
+            with <code>ferroseal decrypt</code> (CLI) or the FerroSeal Desktop app. Zstd-compressed containers
+            created by Desktop or CLI defaults also decrypt seamlessly here via pure-Rust <code>ruzstd</code>.
           </p>
         </details>
       </section>

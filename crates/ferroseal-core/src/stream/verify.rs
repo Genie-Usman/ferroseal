@@ -179,17 +179,23 @@ impl ParallelStreamVerifier {
         let max_frame_len = (header.chunk_size as usize) + 64;
 
         std::thread::scope(|scope| -> Result<VerificationReport> {
-            // Keep channels strictly inside `thread::scope` and drop receivers before the
+            // Keep channels strictly inside `thread::scope` and drop receivers/permits before the
             // scope closes so early errors from `sequencer_loop` immediately unblock
             // worker and producer sends (preventing channel-full deadlocks).
             let (job_tx, job_rx) = bounded::<VerifyJob>(queue_cap);
             let (res_tx, res_rx) = bounded::<Result<VerifiedChunk>>(queue_cap);
+            // Global in-flight permit semaphore bounding total chunks across job queue,
+            // workers, result queue, and sequencer `BTreeMap` reorder buffer to `<= queue_cap`.
+            let (permit_tx, permit_rx) = bounded::<()>(queue_cap);
+            for _ in 0..queue_cap {
+                let _ = permit_tx.send(());
+            }
 
             let producer_res_tx = res_tx.clone();
 
             // 1. Producer Thread: stream chunk frames
             scope.spawn(move || {
-                if let Err(e) = Self::producer_loop(reader, &job_tx, max_frame_len) {
+                if let Err(e) = Self::producer_loop(reader, &job_tx, &permit_rx, max_frame_len) {
                     let _ = producer_res_tx.send(Err(e));
                 }
             });
@@ -221,24 +227,27 @@ impl ParallelStreamVerifier {
             drop(job_rx);
             drop(res_tx);
 
-            // 3. Sequencer Loop on current thread
-            let report = Self::sequencer_loop(&res_rx, &header);
-            // Explicitly drop `res_rx` BEFORE scope joins producer/workers so any error
-            // immediately closes `res_tx` and tears down background threads without deadlock.
-            drop(res_rx);
-            report
+            // 3. Sequencer Loop on current thread; consumes `res_rx` and `permit_tx` by value
+            // so both are guaranteed dropped BEFORE `scope` joins on early Err or unwind.
+            Self::sequencer_loop(res_rx, permit_tx, &header)
         })
     }
 
     fn producer_loop<R: Read>(
         reader: &mut R,
         job_tx: &Sender<VerifyJob>,
+        permit_rx: &Receiver<()>,
         max_frame_len: usize,
     ) -> Result<()> {
         let mut len_bytes = [0u8; 4];
         let mut chunk_index: u64 = 0;
 
         loop {
+            // Acquire an in-flight permit before reading/allocating the next chunk frame
+            if permit_rx.recv().is_err() {
+                break;
+            }
+
             // Read the first byte separately (retrying on EINTR) so 1..=3 trailing
             // garbage bytes are never mistaken for a clean EOF after CHUNK_FLAG_FINAL.
             let first = loop {
@@ -345,8 +354,10 @@ impl ParallelStreamVerifier {
         }
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn sequencer_loop(
-        res_rx: &Receiver<Result<VerifiedChunk>>,
+        res_rx: Receiver<Result<VerifiedChunk>>,
+        permit_tx: Sender<()>,
         header: &ContainerHeader,
     ) -> Result<VerificationReport> {
         let mut expected_chunk_index: u64 = 0;
@@ -358,6 +369,7 @@ impl ParallelStreamVerifier {
             while let Some(chunk) = buffer.remove(&expected_chunk_index) {
                 total_ciphertext_bytes += chunk.ciphertext_len as u64;
                 expected_chunk_index += 1;
+                let _ = permit_tx.try_send(());
 
                 if chunk.is_final {
                     saw_final = true;
@@ -374,6 +386,7 @@ impl ParallelStreamVerifier {
                     if chunk.chunk_index == expected_chunk_index {
                         total_ciphertext_bytes += chunk.ciphertext_len as u64;
                         expected_chunk_index += 1;
+                        let _ = permit_tx.try_send(());
 
                         if chunk.is_final {
                             break;
@@ -411,7 +424,9 @@ impl ParallelStreamVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::{ParallelStreamEncryptor, SyncEncryptor};
+    #[cfg(feature = "parallel")]
+    use crate::stream::ParallelStreamEncryptor;
+    use crate::stream::SyncEncryptor;
     use std::io::Cursor;
 
     #[test]
@@ -443,6 +458,7 @@ mod tests {
         assert_eq!(report.cipher, CipherSuite::Aes256Gcm);
     }
 
+    #[cfg(feature = "parallel")]
     #[test]
     fn test_parallel_verify_valid_stream() {
         let dek = SecretKey::generate();
@@ -538,6 +554,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "parallel")]
     #[test]
     fn test_parallel_verify_rejects_trailing_garbage_bytes() {
         let dek = SecretKey::generate();
@@ -571,6 +588,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "parallel")]
     #[test]
     fn test_parallel_verify_multi_chunk_early_error_does_not_deadlock() {
         let dek = SecretKey::generate();

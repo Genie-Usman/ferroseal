@@ -135,7 +135,7 @@ pub fn execute(args: PackArgs, json_mode: bool, quiet_mode: bool) -> Result<()> 
     let stub_len = stub_bytes.len() as u64;
 
     // 5. Setup output destination (reject in-place overwrite & write atomically via sibling temp)
-    let output_path = args.output.unwrap_or_else(|| {
+    let output_path = args.resolved_output().cloned().unwrap_or_else(|| {
         let stem = args.input.file_stem().unwrap_or_default().to_string_lossy();
         #[cfg(windows)]
         let ext = "exe";
@@ -327,12 +327,18 @@ fn resolve_passphrase(
     env_var_arg: Option<&str>,
 ) -> Result<Zeroizing<String>> {
     if let Some(pass) = passphrase_arg {
+        if pass.is_empty() {
+            bail!("Passkey cannot be empty");
+        }
         return Ok(Zeroizing::new(pass.to_string()));
     }
 
     if let Some(var_name) = env_var_arg {
         let val = std::env::var(var_name)
             .with_context(|| format!("Environment variable '{var_name}' not found"))?;
+        if val.is_empty() {
+            bail!("Environment variable '{var_name}' is empty");
+        }
         return Ok(Zeroizing::new(val));
     }
 

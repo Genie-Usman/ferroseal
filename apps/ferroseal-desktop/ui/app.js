@@ -49,6 +49,7 @@
     rotOutput: document.getElementById('rotOutput'),
     rotOldPass: document.getElementById('rotOldPass'),
     rotNewPass: document.getElementById('rotNewPass'),
+    rotNewPassConfirm: document.getElementById('rotNewPassConfirm'),
     btnRotBrowse: document.getElementById('btnRotBrowse'),
     btnRotSave: document.getElementById('btnRotSave'),
     btnRotate: document.getElementById('btnRotate'),
@@ -75,6 +76,8 @@
 
   let activeEncJobId = null;
   let activeDecJobId = null;
+  let lastDropKey = "";
+  let lastDropAt = 0;
 
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes === 0) return "0 B";
@@ -119,18 +122,21 @@
     }
   }
 
-  async function loadInputFile(path) {
+  async function loadInputFile(path, autoSwitch) {
     if (!path || !invoke) return;
-    if (path.toLowerCase().endsWith(".epkg")) {
+    if (autoSwitch && path.toLowerCase().endsWith(".epkg")) {
       elements.decInput.value = path;
+      elements.decOutput.value = "";
       elements.verInput.value = path;
       elements.rotInput.value = path;
+      elements.rotOutput.value = "";
       elements.inspInput.value = path;
       switchTab("decrypt");
       return;
     }
     elements.encInput.value = path;
-    switchTab("encrypt");
+    elements.encOutput.value = "";
+    if (autoSwitch) switchTab("encrypt");
     try {
       const info = await invoke("get_file_info", { path });
       elements.encFileMeta.textContent = `${info.name} (${formatBytes(info.size_bytes)})`;
@@ -141,12 +147,18 @@
 
   function handleDroppedPaths(paths) {
     elements.dropOverlay.classList.add("hidden");
-    if (Array.isArray(paths) && paths.length > 0) {
-      loadInputFile(paths[0]);
-    }
+    if (!Array.isArray(paths) || paths.length === 0) return;
+    const first = paths[0];
+    const now = Date.now();
+    // Deduplicate duplicate platform drag-drop emissions within a 250ms window
+    if (first === lastDropKey && now - lastDropAt < 250) return;
+    lastDropKey = first;
+    lastDropAt = now;
+    loadInputFile(first, true);
   }
 
   async function initDragDropAndEvents() {
+    let nativeDragWired = false;
     const getCurrentWebview = tauri?.webview?.getCurrentWebview;
     if (typeof getCurrentWebview === "function") {
       try {
@@ -162,6 +174,7 @@
               handleDroppedPaths(payload.paths);
             }
           });
+          nativeDragWired = true;
         }
       } catch {
         // Fallback event listeners registered below
@@ -169,12 +182,14 @@
     }
 
     if (typeof listen === "function") {
-      listen("tauri://drag-enter", () => elements.dropOverlay.classList.remove("hidden"));
-      listen("tauri://drag-leave", () => elements.dropOverlay.classList.add("hidden"));
-      listen("tauri://drag-drop", (event) => handleDroppedPaths(event.payload?.paths || event.payload));
-      listen("file-drag-enter", () => elements.dropOverlay.classList.remove("hidden"));
-      listen("file-drag-leave", () => elements.dropOverlay.classList.add("hidden"));
-      listen("file-drop", (event) => handleDroppedPaths(event.payload));
+      if (!nativeDragWired) {
+        listen("tauri://drag-enter", () => elements.dropOverlay.classList.remove("hidden"));
+        listen("tauri://drag-leave", () => elements.dropOverlay.classList.add("hidden"));
+        listen("tauri://drag-drop", (event) => handleDroppedPaths(event.payload?.paths || event.payload));
+        listen("file-drag-enter", () => elements.dropOverlay.classList.remove("hidden"));
+        listen("file-drag-leave", () => elements.dropOverlay.classList.add("hidden"));
+        listen("file-drop", (event) => handleDroppedPaths(event.payload));
+      }
 
       listen("progress-event", (event) => {
         const p = event.payload;
@@ -193,7 +208,7 @@
 
   elements.btnEncBrowse.addEventListener("click", async () => {
     const path = await invoke("select_file", { title: "Select File to Encrypt" });
-    if (path) loadInputFile(path);
+    if (path) loadInputFile(path, false);
   });
 
   elements.btnEncSave.addEventListener("click", async () => {
@@ -205,7 +220,10 @@
 
   elements.btnDecBrowse.addEventListener("click", async () => {
     const path = await invoke("select_file", { title: "Select .epkg Container" });
-    if (path) elements.decInput.value = path;
+    if (path) {
+      elements.decInput.value = path;
+      elements.decOutput.value = "";
+    }
   });
 
   elements.btnDecSave.addEventListener("click", async () => {
@@ -228,7 +246,10 @@
 
   elements.btnRotBrowse.addEventListener("click", async () => {
     const path = await invoke("select_file", { title: "Select .epkg Container to Rotate" });
-    if (path) elements.rotInput.value = path;
+    if (path) {
+      elements.rotInput.value = path;
+      elements.rotOutput.value = "";
+    }
   });
 
   elements.btnRotSave.addEventListener("click", async () => {
@@ -321,6 +342,8 @@
         summary.output_path
       );
     } catch (err) {
+      elements.encProgressWrap.classList.add("hidden");
+      elements.encProgressFill.style.width = "0%";
       showResult(resEl, false, `Encryption failed: ${escapeHtml(err)}`);
     } finally {
       activeEncJobId = null;
@@ -379,6 +402,8 @@
         summary.output_path
       );
     } catch (err) {
+      elements.decProgressWrap.classList.add("hidden");
+      elements.decProgressFill.style.width = "0%";
       showResult(resEl, false, `Decryption failed: ${escapeHtml(err)}`);
     } finally {
       activeDecJobId = null;
@@ -418,7 +443,7 @@
         </div>`;
       out.classList.remove("hidden");
     } catch (err) {
-      out.innerHTML = `<div style="color:#fca5a5;">Inspection failed: ${escapeHtml(err)}</div>`;
+      out.innerHTML = `<div class="inspect-err">Inspection failed: ${escapeHtml(err)}</div>`;
       out.classList.remove("hidden");
     }
   }
@@ -472,6 +497,7 @@
     const outputPath = elements.rotOutput.value.trim() || null;
     const oldPass = elements.rotOldPass.value;
     const newPass = elements.rotNewPass.value;
+    const newPassConfirm = elements.rotNewPassConfirm.value;
     const resEl = elements.rotResult;
     resEl.classList.add("hidden");
 
@@ -481,6 +507,10 @@
     }
     if (!oldPass || !newPass) {
       showResult(resEl, false, "Enter both the current passphrase and the new passphrase.");
+      return;
+    }
+    if (newPass !== newPassConfirm) {
+      showResult(resEl, false, "New passphrase confirmation does not match.");
       return;
     }
 

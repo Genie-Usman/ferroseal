@@ -162,8 +162,9 @@ impl<R: Read + Seek> SeekableChunkReader<R> {
         }
 
         let chunk_size = u64::from(self.header.chunk_size);
-        let max_read = usize::try_from((self.plaintext_total_len - offset).min(buf.len() as u64))
-            .map_err(|_| CoreError::CryptoError("Read length exceeds platform usize".into()))?;
+        let max_read =
+            usize::try_from((self.plaintext_total_len - offset).min(buf.len() as u64))
+                .map_err(|_| CoreError::CryptoError("Read length exceeds platform usize".into()))?;
         let target_slice = &mut buf[..max_read];
 
         let start_chunk = usize::try_from(offset / chunk_size)

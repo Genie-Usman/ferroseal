@@ -1,8 +1,9 @@
 //! `ferroseal-wasm`: WebAssembly (`wasm32-unknown-unknown`) bindings for `FerroSeal` (`.epkg`).
 //!
-//! Enables 100% client-side, zero-backend authenticated streaming encryption, decryption,
-//! non-decrypting inspection, integrity verification, Hybrid Post-Quantum (`X25519 + ML-KEM-768`)
-//! key generation, and Shamir `M-of-N` quorum secret sharing directly in web browsers.
+//! Enables 100% client-side, zero-backend authenticated streaming encryption, decryption
+//! (including pure-Rust Zstd decompression of Desktop/CLI containers), non-decrypting header
+//! inspection, integrity verification, Hybrid Post-Quantum (`X25519 + ML-KEM-768`) key
+//! generation, and Shamir `M-of-N` quorum secret sharing directly in web browsers.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -29,6 +30,7 @@ use rand::RngCore;
 use serde::Serialize;
 use std::io::Cursor;
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 /// Browser-safe default Argon2id memory cost (16 MiB) for responsive WASM execution.
 /// Native CLI/Desktop defaults remain 64 MiB; callers can override via `kdf_memory_kib`.
@@ -92,6 +94,36 @@ struct QuorumReconstructJson {
     shares_used: usize,
 }
 
+fn parse_cipher_suite(cipher: Option<&str>) -> Result<CipherSuite, String> {
+    match cipher
+        .unwrap_or("aes256gcm")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "aes256gcm" | "aes-256-gcm" | "aes_256_gcm" | "aes" => Ok(CipherSuite::Aes256Gcm),
+        "chacha20poly1305" | "chacha20-poly1305" | "chacha20_poly1305" | "chacha" => {
+            Ok(CipherSuite::ChaCha20Poly1305)
+        }
+        other => Err(format!(
+            "Unsupported cipher suite '{other}': expected 'aes256gcm' or 'chacha20poly1305'"
+        )),
+    }
+}
+
+fn parse_shares_list(raw_shares: &[String]) -> Result<Vec<RecoveryShare>, String> {
+    let mut parsed = Vec::new();
+    for raw in raw_shares {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            parsed.push(
+                RecoveryShare::parse_armored(trimmed).map_err(|e| format!("Invalid share: {e}"))?,
+            );
+        }
+    }
+    Ok(parsed)
+}
+
 /// Core pure-Rust encryption helper callable from both WASM and native tests.
 pub fn encrypt_bytes_core(
     plaintext: &[u8],
@@ -100,11 +132,7 @@ pub fn encrypt_bytes_core(
     cipher: Option<&str>,
     kdf_memory_kib: Option<u32>,
 ) -> Result<Vec<u8>, String> {
-    let cipher_suite = match cipher.unwrap_or("aes256gcm").to_ascii_lowercase().as_str() {
-        "chacha20poly1305" | "chacha" => CipherSuite::ChaCha20Poly1305,
-        _ => CipherSuite::Aes256Gcm,
-    };
-
+    let cipher_suite = parse_cipher_suite(cipher)?;
     let mem_kib = kdf_memory_kib.unwrap_or(DEFAULT_WASM_KDF_MEMORY_KIB);
     let dek = SecretKey::generate();
     let mut recipient_slots = Vec::new();
@@ -176,6 +204,7 @@ fn unwrap_dek_for_container(
     header: &ContainerHeader,
     passphrase: Option<&str>,
     secret_key: Option<&str>,
+    shares: Option<&[RecoveryShare]>,
 ) -> Result<SecretKey, String> {
     let pass_clean = passphrase.filter(|s| !s.is_empty());
     let sec_clean = secret_key.map(str::trim).filter(|s| !s.is_empty());
@@ -188,13 +217,20 @@ fn unwrap_dek_for_container(
                 return Ok(dek);
             }
         } else {
-            let sk =
-                parse_secret_key(sec).map_err(|e| format!("Invalid X25519 secret key: {e}"))?;
+            let sk = Zeroizing::new(
+                parse_secret_key(sec).map_err(|e| format!("Invalid X25519 secret key: {e}"))?,
+            );
             if let Ok(dek) =
-                MultiRecipientEnvelope::unwrap_from_header(header, None, Some(&sk), None)
+                MultiRecipientEnvelope::unwrap_from_header(header, None, Some(&*sk), None)
             {
                 return Ok(dek);
             }
+        }
+    }
+
+    if let Some(sh) = shares.filter(|s| !s.is_empty()) {
+        if let Ok(dek) = MultiRecipientEnvelope::unwrap_from_header(header, None, None, Some(sh)) {
+            return Ok(dek);
         }
     }
 
@@ -205,7 +241,10 @@ fn unwrap_dek_for_container(
         }
     }
 
-    Err("Authentication failed — incorrect passphrase/secret key or corrupted container".into())
+    Err(
+        "Authentication failed — incorrect passphrase/secret key/shares or corrupted container"
+            .into(),
+    )
 }
 
 /// Core pure-Rust decryption helper callable from both WASM and native tests.
@@ -214,15 +253,29 @@ pub fn decrypt_bytes_core(
     passphrase: Option<&str>,
     secret_key: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    decrypt_bytes_with_shares_core(container, passphrase, secret_key, None)
+}
+
+/// Core pure-Rust decryption helper supporting Passphrase, X25519, Hybrid PQ, and Shamir Quorum shares.
+pub fn decrypt_bytes_with_shares_core(
+    container: &[u8],
+    passphrase: Option<&str>,
+    secret_key: Option<&str>,
+    shares: Option<&[String]>,
+) -> Result<Vec<u8>, String> {
     let header = ContainerHeader::read_from(&mut Cursor::new(container), None)
         .map_err(|e| format!("Invalid .epkg container header: {e}"))?;
-    let dek = unwrap_dek_for_container(&header, passphrase, secret_key)?;
+    let parsed_shares = match shares {
+        Some(list) => Some(parse_shares_list(list)?),
+        None => None,
+    };
+    let dek = unwrap_dek_for_container(&header, passphrase, secret_key, parsed_shares.as_deref())?;
 
-    let mut output = Vec::new();
-    SyncDecryptor::decrypt(&mut Cursor::new(container), &mut output, &dek)
+    let mut output = Zeroizing::new(Vec::new());
+    SyncDecryptor::decrypt(&mut Cursor::new(container), &mut *output, &dek)
         .map_err(|e| format!("Decryption failed: {e}"))?;
 
-    Ok(output)
+    Ok(std::mem::take(&mut *output))
 }
 
 /// Core pure-Rust non-decrypting inspection helper returning JSON.
@@ -264,9 +317,23 @@ pub fn verify_bytes_core(
     passphrase: Option<&str>,
     secret_key: Option<&str>,
 ) -> Result<String, String> {
+    verify_bytes_with_shares_core(container, passphrase, secret_key, None)
+}
+
+/// Core pure-Rust zero-plaintext-output verification helper supporting Shamir Quorum shares.
+pub fn verify_bytes_with_shares_core(
+    container: &[u8],
+    passphrase: Option<&str>,
+    secret_key: Option<&str>,
+    shares: Option<&[String]>,
+) -> Result<String, String> {
     let header = ContainerHeader::read_from(&mut Cursor::new(container), None)
         .map_err(|e| format!("Invalid .epkg container header: {e}"))?;
-    let dek = unwrap_dek_for_container(&header, passphrase, secret_key)?;
+    let parsed_shares = match shares {
+        Some(list) => Some(parse_shares_list(list)?),
+        None => None,
+    };
+    let dek = unwrap_dek_for_container(&header, passphrase, secret_key, parsed_shares.as_deref())?;
 
     let report = SyncVerifier::verify(&mut Cursor::new(container), &dek)
         .map_err(|e| format!("Verification failed: {e}"))?;
@@ -286,43 +353,50 @@ pub fn verify_bytes_core(
 
 /// Core pure-Rust Shamir M-of-N split helper returning JSON.
 pub fn quorum_split_core(
-    threshold_m: u8,
-    total_shares_n: u8,
+    threshold_m: u32,
+    total_shares_n: u32,
     secret_hex: Option<&str>,
 ) -> Result<String, String> {
-    if threshold_m < 2 {
-        return Err("Threshold M must be at least 2".into());
+    if !(2..=255).contains(&threshold_m) {
+        return Err(format!(
+            "Threshold M must be between 2 and 255 (got {threshold_m})"
+        ));
     }
-    if total_shares_n < threshold_m {
-        return Err("Total shares N cannot be less than threshold M".into());
+    if !(threshold_m..=255).contains(&total_shares_n) {
+        return Err(format!(
+            "Total shares N must be between M ({threshold_m}) and 255 (got {total_shares_n})"
+        ));
     }
+    let m = u8::try_from(threshold_m).map_err(|_| "Threshold M out of u8 bounds".to_string())?;
+    let n =
+        u8::try_from(total_shares_n).map_err(|_| "Total shares N out of u8 bounds".to_string())?;
 
     let secret = if let Some(h) = secret_hex.map(str::trim).filter(|s| !s.is_empty()) {
-        let bytes = hex::decode(h).map_err(|e| format!("Invalid hex secret: {e}"))?;
+        let bytes = Zeroizing::new(hex::decode(h).map_err(|e| format!("Invalid hex secret: {e}"))?);
         if bytes.len() != 32 {
             return Err("Secret must be exactly 32 bytes (64 hex chars)".into());
         }
-        let mut arr = [0u8; 32];
+        let mut arr = Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(&bytes);
         arr
     } else {
-        *SecretKey::generate().as_bytes()
+        Zeroizing::new(*SecretKey::generate().as_bytes())
     };
 
     let mut slot_id = [0u8; 16];
     OsRng.fill_bytes(&mut slot_id);
 
-    let shares = split_secret(&secret, slot_id, threshold_m, total_shares_n)
-        .map_err(|e| format!("Shamir split failed: {e}"))?;
+    let shares =
+        split_secret(&secret, slot_id, m, n).map_err(|e| format!("Shamir split failed: {e}"))?;
     let armored = shares
         .iter()
         .map(RecoveryShare::to_armored_string)
         .collect();
 
     serde_json::to_string(&QuorumSplitJson {
-        threshold_m,
-        total_shares_n,
-        secret_hex: hex::encode(secret),
+        threshold_m: m,
+        total_shares_n: n,
+        secret_hex: hex::encode(secret.as_slice()),
         shares: armored,
     })
     .map_err(|e| format!("JSON serialization failed: {e}"))
@@ -330,25 +404,18 @@ pub fn quorum_split_core(
 
 /// Core pure-Rust Shamir M-of-N reconstruction helper returning JSON.
 pub fn quorum_reconstruct_core(shares: &[String]) -> Result<String, String> {
-    let mut parsed = Vec::new();
-    for raw in shares {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            parsed.push(
-                RecoveryShare::parse_armored(trimmed).map_err(|e| format!("Invalid share: {e}"))?,
-            );
-        }
-    }
-
+    let parsed = parse_shares_list(shares)?;
     if parsed.len() < 2 {
         return Err("At least 2 valid recovery shares are required".into());
     }
 
-    let secret = reconstruct_secret(&parsed, None)
-        .map_err(|e| format!("Shamir reconstruction failed: {e}"))?;
+    let secret = Zeroizing::new(
+        reconstruct_secret(&parsed, None)
+            .map_err(|e| format!("Shamir reconstruction failed: {e}"))?,
+    );
 
     serde_json::to_string(&QuorumReconstructJson {
-        secret_hex: hex::encode(secret),
+        secret_hex: hex::encode(secret.as_slice()),
         shares_used: parsed.len(),
     })
     .map_err(|e| format!("JSON serialization failed: {e}"))
@@ -382,15 +449,30 @@ pub fn encrypt_bytes(
 }
 
 /// Authenticate and decrypt an `.epkg` container back to plaintext bytes.
+///
+/// Supports Passphrase, X25519, Hybrid ML-KEM-768, and optional JSON array of Shamir quorum shares.
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)] // `wasm_bindgen` ABI requires owned `Option<String>`
 pub fn decrypt_bytes(
     container: &[u8],
     passphrase: Option<String>,
     secret_key: Option<String>,
+    shares_json: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
-    decrypt_bytes_core(container, passphrase.as_deref(), secret_key.as_deref())
-        .map_err(|e| JsValue::from_str(&e))
+    let shares_vec: Option<Vec<String>> = match shares_json {
+        Some(ref s) if !s.trim().is_empty() => Some(
+            serde_json::from_str(s)
+                .map_err(|e| JsValue::from_str(&format!("Invalid shares JSON array: {e}")))?,
+        ),
+        _ => None,
+    };
+    decrypt_bytes_with_shares_core(
+        container,
+        passphrase.as_deref(),
+        secret_key.as_deref(),
+        shares_vec.as_deref(),
+    )
+    .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Inspect an `.epkg` container header without decrypting (returns JSON string).
@@ -406,19 +488,34 @@ pub fn verify_bytes(
     container: &[u8],
     passphrase: Option<String>,
     secret_key: Option<String>,
+    shares_json: Option<String>,
 ) -> Result<String, JsValue> {
-    verify_bytes_core(container, passphrase.as_deref(), secret_key.as_deref())
-        .map_err(|e| JsValue::from_str(&e))
+    let shares_vec: Option<Vec<String>> = match shares_json {
+        Some(ref s) if !s.trim().is_empty() => Some(
+            serde_json::from_str(s)
+                .map_err(|e| JsValue::from_str(&format!("Invalid shares JSON array: {e}")))?,
+        ),
+        _ => None,
+    };
+    verify_bytes_with_shares_core(
+        container,
+        passphrase.as_deref(),
+        secret_key.as_deref(),
+        shares_vec.as_deref(),
+    )
+    .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Generate a classical X25519 keypair (returns JSON string).
 #[wasm_bindgen]
 pub fn generate_x25519_keypair() -> Result<String, JsValue> {
-    let (sk, pk) = MultiRecipientEnvelope::generate_x25519_keypair();
+    let (sk_raw, pk) = MultiRecipientEnvelope::generate_x25519_keypair();
+    let sk = Zeroizing::new(sk_raw);
+    let sk_str = Zeroizing::new(format_secret_key(&sk));
     serde_json::to_string(&KeypairJson {
         algorithm: "x25519",
         public_key: format_public_key(&pk),
-        secret_key: format_secret_key(&sk),
+        secret_key: sk_str.as_str().to_string(),
     })
     .map_err(|e| JsValue::from_str(&format!("JSON error: {e}")))
 }
@@ -437,11 +534,14 @@ pub fn generate_pq_keypair() -> Result<String, JsValue> {
 }
 
 /// Split a 32-byte secret into `M-of-N` Shamir recovery shares (returns JSON string).
+///
+/// Accepts `u32` so out-of-range JS integers (e.g. 258) return an explicit error instead
+/// of silently wrapping modulo 256 across the WASM `u8` ABI.
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value)] // `wasm_bindgen` ABI requires owned `Option<String>`
 pub fn quorum_split(
-    threshold_m: u8,
-    total_shares_n: u8,
+    threshold_m: u32,
+    total_shares_n: u32,
     secret_hex: Option<String>,
 ) -> Result<String, JsValue> {
     quorum_split_core(threshold_m, total_shares_n, secret_hex.as_deref())
@@ -459,6 +559,7 @@ pub fn quorum_reconstruct(shares_json: &str) -> Result<String, JsValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferroseal_local_kms::quorum::wrap_for_quorum;
 
     #[test]
     fn test_wasm_core_passphrase_roundtrip_inspect_and_verify() {
@@ -494,31 +595,41 @@ mod tests {
     }
 
     #[test]
-    fn test_wasm_core_hybrid_pq_ml_kem_768_roundtrip() {
+    fn test_wasm_core_hybrid_pq_ml_kem_768_roundtrip_and_cipher_parsing() {
         let (pk, sk) = HybridKem::generate_keypair();
         let pk_str = format_hybrid_public_key(&pk);
         let sk_str = format_hybrid_secret_key(&sk);
 
         let payload = b"Post-quantum ML-KEM-768 encryption directly inside WebAssembly!";
+        // Verify hyphenated `"chacha20-poly1305"` selects ChaCha20Poly1305 cleanly
         let sealed = encrypt_bytes_core(
             payload,
             None,
             Some(&pk_str),
-            Some("chacha20poly1305"),
+            Some("chacha20-poly1305"),
             Some(1024),
         )
         .expect("PQ encrypt should succeed");
 
         let inspect_json: serde_json::Value =
             serde_json::from_str(&inspect_bytes_core(&sealed).unwrap()).unwrap();
+        assert_eq!(inspect_json["cipher_suite"], "ChaCha20Poly1305");
         assert_eq!(inspect_json["recipients"][0]["slot_type"], "HybridPqc");
 
         let opened = decrypt_bytes_core(&sealed, None, Some(sk_str.as_str())).unwrap();
         assert_eq!(opened, payload);
+
+        // Unknown cipher must fail explicitly instead of silently falling back
+        assert!(
+            encrypt_bytes_core(payload, Some("pw"), None, Some("aes-128-ecb"), Some(1024)).is_err()
+        );
     }
 
     #[test]
-    fn test_wasm_core_quorum_split_and_reconstruct() {
+    fn test_wasm_core_quorum_split_reconstruct_and_container_unlock() {
+        // Out-of-range M/N must error rather than wrap modulo 256
+        assert!(quorum_split_core(258, 300, None).is_err());
+
         let split_json: serde_json::Value =
             serde_json::from_str(&quorum_split_core(3, 5, None).unwrap()).unwrap();
         let shares: Vec<String> = split_json["shares"]
@@ -536,5 +647,37 @@ mod tests {
         .unwrap();
         assert_eq!(rec_json["secret_hex"], split_json["secret_hex"]);
         assert_eq!(rec_json["shares_used"], 3);
+
+        // End-to-end Quorum container decrypt & verify in WASM
+        let dek = SecretKey::generate();
+        let (slot, q_shares) = wrap_for_quorum(&dek, 2, 3).unwrap();
+        let mut header = ContainerHeader::new(
+            CipherSuite::Aes256Gcm,
+            DEFAULT_CHUNK_SIZE,
+            Vec::new(),
+            [0x11; 16],
+            1024,
+            1,
+            1,
+        );
+        header.set_recipients(Vec::new());
+        header.add_quorum_slot(slot);
+        let payload = b"Break-glass Shamir quorum container decrypted in WebAssembly!";
+        let mut container = Vec::new();
+        SyncEncryptor::encrypt(&mut Cursor::new(payload), &mut container, &dek, &mut header)
+            .unwrap();
+
+        let armored = vec![
+            q_shares[0].to_armored_string(),
+            q_shares[2].to_armored_string(),
+        ];
+        let verified: serde_json::Value = serde_json::from_str(
+            &verify_bytes_with_shares_core(&container, None, None, Some(&armored)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(verified["valid"], true);
+        let opened =
+            decrypt_bytes_with_shares_core(&container, None, None, Some(&armored)).unwrap();
+        assert_eq!(opened, payload);
     }
 }

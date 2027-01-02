@@ -351,7 +351,8 @@ mod tests {
         )
         .unwrap();
 
-        // Ensure encrypted container is significantly smaller than original plaintext
+        // Ensure encrypted container is significantly smaller than original plaintext when zstd-compress is enabled
+        #[cfg(feature = "zstd-compress")]
         assert!(encrypted.len() < plaintext.len());
 
         let mut decrypted = Vec::new();

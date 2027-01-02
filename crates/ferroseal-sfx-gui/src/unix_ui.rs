@@ -85,7 +85,14 @@ fn prompt_native_passkey(prompt_text: &str, title_suffix: &str) -> Option<Zeroiz
             }
             let mut raw = output.stdout;
             raw.zeroize();
-            return None;
+            // Over SSH or headless macOS sessions, osascript fails with error -1713
+            // ("No user interaction allowed"); fall through to TTY rpassword prompt instead of Cancel.
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            let is_headless_err = stderr_text.contains("-1713")
+                || stderr_text.contains("No user interaction allowed");
+            if !is_headless_err {
+                return None;
+            }
         }
     }
 
@@ -96,8 +103,16 @@ fn prompt_native_passkey(prompt_text: &str, title_suffix: &str) -> Option<Zeroiz
         } else {
             format!("FerroSeal — {title_suffix}")
         };
+        // Prefer `--forms --add-password` so custom prompt & remaining-attempts text is shown
+        // (`zenity --password` drops `--text`); fall back to `--password` if `--forms` fails.
         if let Ok(output) = Command::new("zenity")
-            .args(["--password", &format!("--title={title}")])
+            .args([
+                "--forms",
+                "--no-markup",
+                &format!("--title={title}"),
+                &format!("--text={prompt_text}"),
+                "--add-password=Passkey",
+            ])
             .output()
         {
             if output.status.success() {
@@ -105,7 +120,10 @@ fn prompt_native_passkey(prompt_text: &str, title_suffix: &str) -> Option<Zeroiz
             }
             let mut raw = output.stdout;
             raw.zeroize();
-            return None;
+            // Exit code 1/5 = user Cancel or timeout; other failures fall through to kdialog/TTY
+            if matches!(output.status.code(), Some(1 | 5)) {
+                return None;
+            }
         }
 
         if let Ok(output) = Command::new("kdialog")

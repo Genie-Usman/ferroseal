@@ -3,14 +3,19 @@
 use crate::cli::DecryptArgs;
 use crate::commands::{
     create_sibling_temp_file, ensure_distinct_output, parse_identity_file, unwrap_dek_from_header,
+    warn_if_insecure_secret_file,
 };
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
-use ferroseal_core::format::{find_sfx_trailer, ContainerHeader};
+use ferroseal_core::format::{
+    find_sfx_trailer, ContainerHeader, EPKG_MAGIC, MAX_HEADER_SIZE, MIN_HEADER_SIZE,
+};
 use ferroseal_core::stream::SyncDecryptor;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs::File;
-use std::io::{stdin, stdout, BufReader, BufWriter, Cursor, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{
+    stdin, stdout, BufReader, BufWriter, Cursor, IsTerminal, Read, Seek, SeekFrom, Write,
+};
 use std::path::{Path, PathBuf};
 
 /// Execute the decryption subcommand.
@@ -184,10 +189,10 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             )
         }
         (None, Some(out_path)) => {
-            let mut all_data = Vec::new();
-            stdin().read_to_end(&mut all_data)?;
-
-            let unverified_header = ContainerHeader::read_from(&mut Cursor::new(&all_data), None)
+            // Stream stdin in O(1) memory: read only the <= 64 KiB container header prefix,
+            // unwrap DEK, then chain the captured header bytes with the remaining stdin stream.
+            let mut stdin_lock = stdin().lock();
+            let (unverified_header, raw_header) = read_framed_header(&mut stdin_lock)
                 .context("Failed to parse .epkg container header from stdin")?;
 
             let dek = unwrap_dek_from_header(
@@ -199,8 +204,9 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
 
             let mut temp_out = create_sibling_temp_file(out_path)?;
             let dec_res = {
+                let mut chained_reader = Cursor::new(raw_header).chain(stdin_lock);
                 let mut writer = BufWriter::new(temp_out.as_file_mut());
-                let res = SyncDecryptor::decrypt(&mut Cursor::new(&all_data), &mut writer, &dek);
+                let res = SyncDecryptor::decrypt(&mut chained_reader, &mut writer, &dek);
                 if res.is_ok() {
                     writer.flush()?;
                 }
@@ -215,11 +221,9 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             (hdr, bytes, "<stdin>".into(), out_path.display().to_string())
         }
         (None, None) => {
-            // Full pipe: stdin -> stdout
-            let mut all_data = Vec::new();
-            stdin().read_to_end(&mut all_data)?;
-
-            let unverified_header = ContainerHeader::read_from(&mut Cursor::new(&all_data), None)
+            // Full pipe: stdin -> stdout in O(1) streaming memory
+            let mut stdin_lock = stdin().lock();
+            let (unverified_header, raw_header) = read_framed_header(&mut stdin_lock)
                 .context("Failed to parse .epkg container header from stdin")?;
 
             let dek = unwrap_dek_from_header(
@@ -229,10 +233,10 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                 shares_opt,
             )?;
 
+            let mut chained_reader = Cursor::new(raw_header).chain(stdin_lock);
             let mut writer = stdout().lock();
-            let (hdr, bytes) =
-                SyncDecryptor::decrypt(&mut Cursor::new(&all_data), &mut writer, &dek)
-                    .context("Decryption failed across stdio pipe")?;
+            let (hdr, bytes) = SyncDecryptor::decrypt(&mut chained_reader, &mut writer, &dek)
+                .context("Decryption failed across stdio pipe")?;
 
             (hdr, bytes, "<stdin>".into(), "<stdout>".into())
         }
@@ -248,7 +252,12 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             "cipher_suite": format!("{:?}", header.cipher_suite),
             "file_id": hex::encode(header.file_id),
         });
-        println!("{json_result}");
+        // Never corrupt piped plaintext on stdout with JSON metadata
+        if out_label == "<stdout>" {
+            eprintln!("{json_result}");
+        } else {
+            println!("{json_result}");
+        }
     } else if !quiet_mode && out_label != "<stdout>" {
         println!(
             "{} Decrypted {} ({} bytes) -> {}",
@@ -260,6 +269,29 @@ pub fn execute(args: DecryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
     }
 
     Ok(())
+}
+
+/// Read only the bounded length-prefixed `.epkg` header (<= 64 KiB + 10 B) from a non-seekable
+/// stream and return both the parsed header and the exact raw prefix bytes for chaining.
+fn read_framed_header<R: Read>(reader: &mut R) -> Result<(ContainerHeader, Vec<u8>)> {
+    let mut prefix = [0u8; 10];
+    reader
+        .read_exact(&mut prefix)
+        .context("Stream ended before .epkg header prefix")?;
+    if prefix[0..4] != EPKG_MAGIC {
+        bail!("Invalid .epkg magic bytes on stdin");
+    }
+    let body_len = u32::from_be_bytes([prefix[6], prefix[7], prefix[8], prefix[9]]) as usize;
+    if !(MIN_HEADER_SIZE..=MAX_HEADER_SIZE).contains(&body_len) {
+        bail!("Invalid .epkg header length ({body_len} bytes)");
+    }
+    let mut raw = vec![0u8; 10 + body_len];
+    raw[..10].copy_from_slice(&prefix);
+    reader
+        .read_exact(&mut raw[10..])
+        .context("Stream ended before complete .epkg header body")?;
+    let header = ContainerHeader::read_from(&mut Cursor::new(&raw), None)?;
+    Ok((header, raw))
 }
 
 fn create_progress_bar(total_bytes: u64, hidden: bool) -> ProgressBar {
@@ -283,20 +315,30 @@ fn resolve_passphrase(
     key_file_arg: Option<&Path>,
 ) -> Result<zeroize::Zeroizing<String>> {
     if let Some(pass) = passphrase_arg {
+        if pass.is_empty() {
+            bail!("Passphrase cannot be empty");
+        }
         return Ok(zeroize::Zeroizing::new(pass.to_string()));
     }
 
     if let Some(var_name) = env_var_arg {
         let val = std::env::var(var_name)
             .with_context(|| format!("Environment variable '{var_name}' not found"))?;
+        if val.is_empty() {
+            bail!("Environment variable '{var_name}' is empty");
+        }
         return Ok(zeroize::Zeroizing::new(val));
     }
 
     if let Some(key_path) = key_file_arg {
+        warn_if_insecure_secret_file(key_path);
         let bytes = zeroize::Zeroizing::new(
             std::fs::read(key_path)
                 .with_context(|| format!("Failed to read key file: {:?}", key_path))?,
         );
+        if bytes.is_empty() {
+            bail!("Key file '{:?}' cannot be empty", key_path);
+        }
         return Ok(zeroize::Zeroizing::new(hex::encode(&*bytes)));
     }
 

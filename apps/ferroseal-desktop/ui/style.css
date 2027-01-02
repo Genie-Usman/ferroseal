@@ -430,3 +430,31 @@ input:focus, textarea:focus, select:focus {
   font-size: 13px;
   color: var(--text-muted);
 }
+
+.mt-0 {
+  margin-top: 0;
+}
+
+.mt-sm {
+  margin-top: 8px;
+}
+
+.mt-md {
+  margin-top: 16px;
+}
+
+.mt-lg {
+  margin-top: 18px;
+}
+
+.inspect-err {
+  color: #fca5a5;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}

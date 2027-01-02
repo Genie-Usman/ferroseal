@@ -7,7 +7,7 @@
 
 use crate::MAX_ATTEMPTS;
 use ferroseal_sfx::{EphemeralSandbox, SfxPayload};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,28 +19,31 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, GetDeviceCaps, InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, LOGPIXELSY, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, LOGPIXELSY,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_EMPTYUNDOBUFFER, EM_SETPASSWORDCHAR, ODS_DISABLED, ODS_SELECTED,
 };
+use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, SetFocus, VK_ESCAPE, VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, DrawIconEx, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow, LoadCursorW, LoadImageW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, BN_CLICKED, BS_OWNERDRAW,
-    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HICON, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    AdjustWindowRectEx, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
+    LoadCursorW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, UnregisterClassW, BN_CLICKED, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW,
+    DI_NORMAL, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_KEYDOWN, WM_PAINT, WM_SETFONT,
+    WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use zeroize::Zeroizing;
 
@@ -79,22 +82,54 @@ const COL_DANGER_BORDER: COLORREF = rgb(0x7f, 0x1d, 0x1d);
 const COL_WARN: COLORREF = rgb(0xfb, 0xbf, 0x24);
 const COL_WARN_BG: COLORREF = rgb(0x2a, 0x21, 0x11);
 
-/// Owned Win32 GDI/USER resources automatically freed on drop even on early error returns.
-struct GdiResources {
+const fn scale_px(px: i32, dpi: i32) -> i32 {
+    (px * dpi + 48) / 96
+}
+
+/// DPI-scaled GDI font set recreated dynamically on `WM_DPICHANGED`.
+struct FontSet {
     font_title: HFONT,
     font_body: HFONT,
     font_small: HFONT,
     font_bold: HFONT,
-    brush_bg: HBRUSH,
-    brush_input: HBRUSH,
-    icon_big: HICON,
-    icon_small: HICON,
-    icon_header: HICON,
 }
 
-impl Drop for GdiResources {
+impl FontSet {
+    fn create(dpi: i32) -> Self {
+        let make_font = |pt_px: i32, weight: i32| -> HFONT {
+            let face = to_wide("Segoe UI");
+            // SAFETY: `face` is NUL-terminated UTF-16 and all font parameters are valid Win32 constants.
+            unsafe {
+                CreateFontW(
+                    -scale_px(pt_px, dpi),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32,
+                    CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_SWISS) as u32,
+                    face.as_ptr(),
+                )
+            }
+        };
+        Self {
+            font_title: make_font(17, FW_BOLD as i32),
+            font_body: make_font(14, FW_NORMAL as i32),
+            font_small: make_font(12, FW_NORMAL as i32),
+            font_bold: make_font(13, FW_SEMIBOLD as i32),
+        }
+    }
+}
+
+impl Drop for FontSet {
     fn drop(&mut self) {
-        // SAFETY: Every handle below is owned exclusively by `GdiResources` and released once on drop.
+        // SAFETY: Every HFONT handle below is owned exclusively by `FontSet` and released once.
         unsafe {
             for font in [
                 self.font_title,
@@ -106,6 +141,23 @@ impl Drop for GdiResources {
                     DeleteObject(font.cast());
                 }
             }
+        }
+    }
+}
+
+/// Owned Win32 GDI/USER resources automatically freed on drop even on early error returns.
+struct GdiResources {
+    brush_bg: HBRUSH,
+    brush_input: HBRUSH,
+    icon_big: HICON,
+    icon_small: HICON,
+    icon_header: HICON,
+}
+
+impl Drop for GdiResources {
+    fn drop(&mut self) {
+        // SAFETY: Every handle below is owned exclusively by `GdiResources` and released once on drop.
+        unsafe {
             for brush in [self.brush_bg, self.brush_input] {
                 if !brush.is_null() {
                     DeleteObject(brush.cast());
@@ -146,7 +198,7 @@ struct PaintSnapshot {
 /// Immutable window context stored in `GWLP_USERDATA` after all child controls are created.
 /// Only shared `&WindowCtx` references are ever formed inside `wnd_proc`.
 struct WindowCtx {
-    dpi: i32,
+    dpi: Cell<i32>,
     is_preview: bool,
     subtitle: String,
     cipher_badge: String,
@@ -154,6 +206,8 @@ struct WindowCtx {
     hwnd_edit: HWND,
     hwnd_toggle: HWND,
     hwnd_unlock: HWND,
+    hwnd_cancel: HWND,
+    fonts: RefCell<FontSet>,
     res: GdiResources,
     payload: Option<Arc<SfxPayload>>,
     cancel_flag: Arc<AtomicBool>,
@@ -164,7 +218,7 @@ struct WindowCtx {
 
 impl WindowCtx {
     fn s(&self, px: i32) -> i32 {
-        (px * self.dpi + 48) / 96
+        scale_px(px, self.dpi.get())
     }
 
     /// Signal worker cancellation and join the background thread outside any `RefCell` borrow.
@@ -307,34 +361,8 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
         }
     };
 
-    let make_font = |pt_px: i32, weight: i32| -> HFONT {
-        let face = to_wide("Segoe UI");
-        // SAFETY: `face` is NUL-terminated UTF-16 and all font parameters are valid Win32 constants.
-        unsafe {
-            CreateFontW(
-                -scale(pt_px),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                (DEFAULT_PITCH | FF_SWISS) as u32,
-                face.as_ptr(),
-            )
-        }
-    };
-
+    let fonts = FontSet::create(dpi);
     let res = GdiResources {
-        font_title: make_font(17, FW_BOLD as i32),
-        font_body: make_font(14, FW_NORMAL as i32),
-        font_small: make_font(12, FW_NORMAL as i32),
-        font_bold: make_font(13, FW_SEMIBOLD as i32),
         // SAFETY: Standard Win32 GDI solid brush creation; owned by `GdiResources` for RAII cleanup.
         brush_bg: unsafe { CreateSolidBrush(COL_BG) },
         // SAFETY: Standard Win32 GDI solid brush creation; owned by `GdiResources` for RAII cleanup.
@@ -395,15 +423,39 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
         ),
     };
 
-    let win_w = scale(492);
-    let win_h = scale(366);
+    let title = to_wide("FerroSeal — Unlock Protected Application");
+    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+
+    // Compute exact outer window bounds for a 492x376 DPI-scaled client area so the
+    // titlebar/borders never eat into the error banner or footer space.
+    let mut desired = RECT {
+        left: 0,
+        top: 0,
+        right: scale(492),
+        bottom: scale(376),
+    };
+    // SAFETY: `desired` is a valid stack `RECT` adjusted for `style` at current `dpi`.
+    let adjusted = unsafe {
+        AdjustWindowRectExForDpi(
+            &raw mut desired,
+            style,
+            0,
+            0,
+            u32::try_from(dpi).unwrap_or(96),
+        )
+    };
+    if adjusted == 0 {
+        // SAFETY: Fallback to standard non-DPI `AdjustWindowRectEx` if unavailable.
+        unsafe {
+            AdjustWindowRectEx(&raw mut desired, style, 0, 0);
+        }
+    }
+    let win_w = desired.right - desired.left;
+    let win_h = desired.bottom - desired.top;
     // SAFETY: `GetSystemMetrics` safely queries screen dimensions.
     let (scr_w, scr_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let x = ((scr_w - win_w) / 2).max(0);
     let y = ((scr_h - win_h) / 2).max(0);
-
-    let title = to_wide("FerroSeal — Unlock Protected Application");
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
     // SAFETY: `class_name` and `title` are NUL-terminated UTF-16 strings; `hinstance` is valid.
     let hwnd = unsafe {
@@ -456,12 +508,12 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
 
     // Create child controls BEFORE attaching `GWLP_USERDATA` so `WM_PARENTNOTIFY` /
     // `WM_CTLCOLOR*` during child creation never touch `WindowCtx` prematurely.
-    let (hwnd_edit, hwnd_toggle, hwnd_unlock, _hwnd_cancel) =
-        create_child_controls(hwnd, hinstance, dpi, res.font_body, is_preview);
+    let (hwnd_edit, hwnd_toggle, hwnd_unlock, hwnd_cancel) =
+        create_child_controls(hwnd, hinstance, dpi, fonts.font_body, is_preview);
 
     let sandbox_slot = Arc::new(Mutex::new(None));
     let ctx = Box::new(WindowCtx {
-        dpi,
+        dpi: Cell::new(dpi),
         is_preview,
         subtitle,
         cipher_badge,
@@ -469,6 +521,8 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
         hwnd_edit,
         hwnd_toggle,
         hwnd_unlock,
+        hwnd_cancel,
+        fonts: RefCell::new(fonts),
         res,
         payload: payload_opt.map(Arc::new),
         cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -544,26 +598,25 @@ pub(crate) fn run(payload_opt: Option<SfxPayload>) -> Option<(EphemeralSandbox, 
         }
     }
 
-    // Guard against `GetMessageW == -1` leaving a live HWND pointing at `ctx_ptr`:
-    // always detach `GWLP_USERDATA` and destroy the window before reclaiming `Box<WindowCtx>`.
-    // SAFETY: `hwnd` is checked via `IsWindow`; `ctx_ptr` is still valid here.
+    // Guard against `GetMessageW == -1` leaving a live HWND or worker running:
+    // 1. Always join the worker BEFORE destroying `hwnd` (so PostMessageW never targets a destroyed HWND).
+    // 2. Clear `GWLP_USERDATA` and destroy the window.
+    // 3. Unregister window class BEFORE dropping `ctx_box` (so class HICONs outlive registration).
+    // SAFETY: `ctx_ptr` is still valid until reclaimed below; `hwnd` is checked via `IsWindow`.
     unsafe {
+        (*ctx_ptr).cancel_and_join_worker();
         if IsWindow(hwnd) != 0 {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
         }
+        UnregisterClassW(class_name.as_ptr(), hinstance);
     }
 
     // SAFETY: `ctx_ptr` was allocated via `Box::into_raw`, is no longer referenced by any
-    // `HWND`, and is reclaimed exactly once here (joining any worker and freeing GDI handles).
+    // `HWND` or window class, and is reclaimed exactly once here.
     let ctx_box = unsafe { Box::from_raw(ctx_ptr) };
     let succeeded = ctx_box.ui.borrow().succeeded;
     drop(ctx_box);
-
-    // SAFETY: Window is destroyed and class is no longer needed.
-    unsafe {
-        UnregisterClassW(class_name.as_ptr(), hinstance);
-    }
 
     if succeeded {
         sandbox_slot.lock().ok().and_then(|mut g| g.take())
@@ -728,10 +781,42 @@ unsafe extern "system" fn wnd_proc(
             ctx.res.brush_input as LRESULT
         }
         WM_DRAWITEM => {
-            // SAFETY: `lparam` points to a valid `DRAWITEMSTRUCT` supplied by Windows.
+            if lparam == 0 {
+                return 0;
+            }
+            // SAFETY: `lparam` was checked non-null and points to a valid `DRAWITEMSTRUCT` supplied by Windows.
             let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
             paint_owner_draw_button(ctx, dis);
             1
+        }
+        WM_DPICHANGED => {
+            let new_dpi = i32::from((wparam & 0xFFFF) as u16);
+            if new_dpi > 0 {
+                ctx.dpi.set(new_dpi);
+                let new_body_font = {
+                    let mut fonts = ctx.fonts.borrow_mut();
+                    *fonts = FontSet::create(new_dpi);
+                    fonts.font_body
+                };
+                if lparam != 0 {
+                    // SAFETY: Windows supplies a valid suggested `RECT` pointer in `lparam` for `WM_DPICHANGED`.
+                    let suggested = unsafe { &*(lparam as *const RECT) };
+                    // SAFETY: Resizing our top-level window cleanly; no `RefCell` borrow held.
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                relayout_child_controls(hwnd, ctx, new_body_font);
+            }
+            0
         }
         WM_PAINT => {
             let snap = {
@@ -1088,6 +1173,90 @@ fn draw_rounded_box(
     }
 }
 
+fn relayout_child_controls(hwnd: HWND, ctx: &WindowCtx, body_font: HFONT) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is valid.
+    unsafe {
+        GetClientRect(hwnd, &raw mut rc);
+    }
+    let cw = rc.right - rc.left;
+    let ch = rc.bottom - rc.top;
+
+    let pad = ctx.s(20);
+    let card_x = pad;
+    let card_w = cw - pad * 2;
+    let input_y = ctx.s(134);
+    let input_h = ctx.s(30);
+    let toggle_w = ctx.s(64);
+    let gap = ctx.s(8);
+    let input_x = card_x + ctx.s(14);
+    let input_w = card_w - ctx.s(28) - toggle_w - gap;
+
+    let btn_h = ctx.s(36);
+    let btn_y = ch - ctx.s(68);
+    let unlock_w = ctx.s(142);
+    let cancel_w = ctx.s(84);
+
+    // SAFETY: All child handles are valid and no `RefCell` borrow is held across Win32 layout messages.
+    unsafe {
+        SendMessageW(ctx.hwnd_edit, WM_SETFONT, body_font as WPARAM, 1);
+        MoveWindow(ctx.hwnd_edit, input_x, input_y, input_w, input_h, 1);
+        MoveWindow(
+            ctx.hwnd_toggle,
+            input_x + input_w + gap,
+            input_y - ctx.s(2),
+            toggle_w,
+            input_h + ctx.s(4),
+            1,
+        );
+        MoveWindow(
+            ctx.hwnd_unlock,
+            cw - pad - unlock_w,
+            btn_y,
+            unlock_w,
+            btn_h,
+            1,
+        );
+        MoveWindow(
+            ctx.hwnd_cancel,
+            cw - pad - unlock_w - ctx.s(10) - cancel_w,
+            btn_y,
+            cancel_w,
+            btn_h,
+            1,
+        );
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+}
+
+fn measure_text_width(hdc: windows_sys::Win32::Graphics::Gdi::HDC, text: &str, font: HFONT) -> i32 {
+    let wide = to_wide(text);
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `hdc` is active during paint.
+    unsafe {
+        let old_f = SelectObject(hdc, font.cast());
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            -1,
+            &raw mut rc,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_f);
+    }
+    rc.right - rc.left
+}
+
 fn draw_text_line(
     hdc: windows_sys::Win32::Graphics::Gdi::HDC,
     text: &str,
@@ -1139,17 +1308,22 @@ fn paint_owner_draw_button(ctx: &WindowCtx, dis: &DRAWITEMSTRUCT) {
     let len = unsafe { GetWindowTextW(dis.hwndItem, label_buf.as_mut_ptr(), 64) };
     let label = String::from_utf16_lossy(&label_buf[..usize::try_from(len.max(0)).unwrap_or(0)]);
 
+    let font_bold = ctx.fonts.borrow().font_bold;
     draw_text_line(
         dis.hDC,
         &label,
         dis.rcItem,
-        ctx.res.font_bold,
+        font_bold,
         text_col,
         DT_SINGLELINE | DT_VCENTER | DT_CENTER,
     );
 }
 
 fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
+    let (font_title, font_small, font_bold) = {
+        let f = ctx.fonts.borrow();
+        (f.font_title, f.font_small, f.font_bold)
+    };
     // SAFETY: `PAINTSTRUCT` is POD; `BeginPaint` / `EndPaint` pair around GDI drawing.
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -1201,7 +1375,7 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                 right: cw - pad,
                 bottom: pad + ctx.s(22),
             },
-            ctx.res.font_title,
+            font_title,
             COL_TEXT,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -1214,14 +1388,22 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                 right: cw - pad,
                 bottom: pad + ctx.s(38),
             },
-            ctx.res.font_small,
+            font_small,
             COL_TEXT_MUTED,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // Crypto & Size Pills
+        // Crypto & Size Pills (dynamically measured with DT_CALCRECT so long cipher+compression labels never clip)
         let pill_y = pad + ctx.s(40);
-        let pill1_w = ctx.s(128);
+        let pill_pad_x = ctx.s(16);
+        let pill_gap = ctx.s(8);
+        let max_pill_row_w = (cw - pad - text_x).max(ctx.s(120));
+        let pill2_natural = measure_text_width(hdc, &ctx.size_badge, font_small) + pill_pad_x;
+        let pill2_w = pill2_natural.max(ctx.s(64)).min(ctx.s(120));
+        let pill1_natural = measure_text_width(hdc, &ctx.cipher_badge, font_small) + pill_pad_x;
+        let pill1_max = (max_pill_row_w - pill2_w - pill_gap).max(ctx.s(96));
+        let pill1_w = pill1_natural.max(ctx.s(96)).min(pill1_max);
+
         let pill1 = RECT {
             left: text_x,
             top: pill_y,
@@ -1233,15 +1415,15 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
             hdc,
             &ctx.cipher_badge,
             pill1,
-            ctx.res.font_small,
+            font_small,
             COL_ACCENT,
-            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS,
         );
 
         let pill2 = RECT {
-            left: pill1.right + ctx.s(8),
+            left: pill1.right + pill_gap,
             top: pill_y,
-            right: pill1.right + ctx.s(82),
+            right: (pill1.right + pill_gap + pill2_w).min(cw - pad),
             bottom: pill_y + ctx.s(20),
         };
         draw_rounded_box(hdc, pill2, ctx.s(6), COL_SURFACE, COL_BORDER);
@@ -1249,9 +1431,9 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
             hdc,
             &ctx.size_badge,
             pill2,
-            ctx.res.font_small,
+            font_small,
             COL_TEXT_MUTED,
-            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS,
         );
 
         // 2. Passkey Input Card
@@ -1272,7 +1454,7 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                 right: card.right - ctx.s(14),
                 bottom: card.top + ctx.s(30),
             },
-            ctx.res.font_bold,
+            font_bold,
             COL_TEXT_MUTED,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -1295,7 +1477,7 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                 right: card.right - ctx.s(14),
                 bottom: card.bottom - ctx.s(8),
             },
-            ctx.res.font_small,
+            font_small,
             COL_TEXT_SUBTLE,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -1308,7 +1490,7 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                 left: pad,
                 top: fb_top,
                 right: cw - pad,
-                bottom: fb_top + ctx.s(38),
+                bottom: fb_bottom.min(fb_top + ctx.s(44)),
             };
             draw_rounded_box(hdc, banner, ctx.s(8), COL_WARN_BG, COL_WARN);
             draw_text_line(
@@ -1320,7 +1502,7 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                     right: banner.right - ctx.s(10),
                     bottom: banner.bottom - ctx.s(6),
                 },
-                ctx.res.font_small,
+                font_small,
                 COL_WARN,
                 DT_LEFT | DT_WORDBREAK,
             );
@@ -1329,7 +1511,7 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                 left: pad,
                 top: fb_top,
                 right: cw - pad,
-                bottom: fb_bottom.min(fb_top + ctx.s(42)),
+                bottom: fb_bottom.min(fb_top + ctx.s(54)),
             };
             draw_rounded_box(hdc, banner, ctx.s(8), COL_DANGER_BG, COL_DANGER_BORDER);
             draw_text_line(
@@ -1341,7 +1523,7 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                     right: banner.right - ctx.s(10),
                     bottom: banner.bottom - ctx.s(6),
                 },
-                ctx.res.font_small,
+                font_small,
                 COL_DANGER,
                 DT_LEFT | DT_WORDBREAK,
             );
@@ -1355,7 +1537,7 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                     right: cw - pad,
                     bottom: fb_top + ctx.s(18),
                 },
-                ctx.res.font_small,
+                font_small,
                 COL_ACCENT,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
@@ -1388,11 +1570,31 @@ fn paint_window(hwnd: HWND, ctx: &WindowCtx, snap: &PaintSnapshot) {
                 right: cw - pad,
                 bottom: ch - ctx.s(6),
             },
-            ctx.res.font_small,
+            font_small,
             COL_TEXT_SUBTLE,
             DT_LEFT | DT_SINGLELINE,
         );
 
         EndPaint(hwnd, &raw const ps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_win_ui_dpi_scaling_and_embedded_ico_parser() {
+        assert_eq!(scale_px(100, 96), 100);
+        assert_eq!(scale_px(100, 144), 150);
+        assert_eq!(scale_px(100, 192), 200);
+
+        // Verify the embedded Doge Shield `.ico` decodes to a valid non-null Win32 HICON
+        let hicon = load_icon_from_embedded_ico(32);
+        assert!(!hicon.is_null(), "embedded icon.ico failed to load");
+        // SAFETY: `hicon` was created by `CreateIconFromResourceEx` above.
+        unsafe {
+            DestroyIcon(hicon);
+        }
     }
 }

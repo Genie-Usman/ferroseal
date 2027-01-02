@@ -1,7 +1,10 @@
 //! Pack-module command: packages a Python package or Node module directory into an in-memory loadable .epkg archive.
 
 use crate::cli::{CipherArg, PackModuleArgs};
-use crate::commands::{collect_recipients, wrap_recipient_slot};
+use crate::commands::{
+    collect_recipients, create_secret_file, create_sibling_temp_file, warn_if_insecure_secret_file,
+    wrap_recipient_slot,
+};
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ferroseal_core::crypto::CipherSuite;
@@ -11,8 +14,7 @@ use ferroseal_core::memory::SecretKey;
 use ferroseal_core::package::{PackageArchive, PackageBuilder};
 use ferroseal_core::stream::{ParallelConfig, ParallelStreamEncryptor, SyncEncryptor};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::fs::File;
-use std::io::{stdin, Cursor, IsTerminal, Write};
+use std::io::{stdin, BufWriter, Cursor, IsTerminal, Write};
 use std::path::Path;
 
 /// Execute the pack-module subcommand.
@@ -99,39 +101,50 @@ pub fn execute(args: PackModuleArgs, json_mode: bool, quiet_mode: bool) -> Resul
     }
 
     let mut quorum_slot_opt = None;
+    let mut minted_quorum_shares: Option<Vec<String>> = None;
     if let Some(ref quorum_spec) = args.create_quorum {
+        if args.quorum_out_dir.is_none() && quiet_mode && !json_mode {
+            bail!(
+                "Refusing to mint Shamir quorum shares under --quiet without --quorum-out-dir (generated shares would be permanently lost)"
+            );
+        }
         let (m, n) = parse_quorum_spec(quorum_spec)?;
         let (slot, shares) = ferroseal_local_kms::quorum::wrap_for_quorum(&dek, m, n)?;
+        let armored: Vec<String> = shares.iter().map(|s| s.to_armored_string()).collect();
 
         if let Some(ref out_dir) = args.quorum_out_dir {
             std::fs::create_dir_all(out_dir).with_context(|| {
                 format!("Failed to create quorum output directory: {:?}", out_dir)
             })?;
 
-            for (idx, share) in shares.iter().enumerate() {
+            for (idx, share_str) in armored.iter().enumerate() {
                 let file_path = out_dir.join(format!("share_{}_of_{}.epkgshare", idx + 1, n));
-                let mut f = {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .mode(0o600)
-                            .open(&file_path)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        File::create(&file_path)
-                    }
-                }
-                .with_context(|| format!("Failed to write share file: {:?}", file_path))?;
+                let mut f = create_secret_file(&file_path)?;
                 writeln!(f, "# .epkg Break-Glass Emergency Recovery Share")?;
                 writeln!(f, "# Quorum: {}-of-{} required to recover secret", m, n)?;
                 writeln!(f, "# Slot ID: {}", hex::encode(slot.slot_id.as_slice()))?;
-                writeln!(f, "{}", share.to_armored_string())?;
+                writeln!(f, "{share_str}")?;
             }
+        } else if json_mode {
+            minted_quorum_shares = Some(armored);
+        } else {
+            println!(
+                "{}",
+                "═══════════════════════════════════════════════════════════".dimmed()
+            );
+            println!(
+                "  {} ({}-of-{})",
+                "🔑 Generated Break-Glass Quorum Shares:".bold().cyan(),
+                m,
+                n
+            );
+            for (idx, share_str) in armored.iter().enumerate() {
+                println!("    [{}] {}", idx + 1, share_str.green());
+            }
+            println!(
+                "{}",
+                "═══════════════════════════════════════════════════════════".dimmed()
+            );
         }
         quorum_slot_opt = Some(slot);
     }
@@ -161,15 +174,14 @@ pub fn execute(args: PackModuleArgs, json_mode: bool, quiet_mode: bool) -> Resul
         channel_capacity: t * 2,
     });
 
-    // 5. Output file path
-    let output_path = args.output.unwrap_or_else(|| {
+    // 5. Output file path (accept both positional and -o/--output; write atomically via sibling temp)
+    let output_path = args.resolved_output().cloned().unwrap_or_else(|| {
         let mut p = args.input.clone();
         p.set_extension("epkg");
         p
     });
 
-    let out_file = File::create(&output_path)
-        .with_context(|| format!("Failed to create output file: {:?}", output_path))?;
+    let mut temp_out = create_sibling_temp_file(&output_path)?;
 
     let pb = if quiet_mode || json_mode {
         ProgressBar::hidden()
@@ -184,26 +196,37 @@ pub fn execute(args: PackModuleArgs, json_mode: bool, quiet_mode: bool) -> Resul
         pb
     };
 
-    let mut reader = Cursor::new(unencrypted_package_bytes);
-    let mut progress_writer = pb.wrap_write(out_file);
+    let bytes_written = {
+        let mut reader = Cursor::new(unencrypted_package_bytes);
+        let writer = BufWriter::new(temp_out.as_file_mut());
+        let mut progress_writer = pb.wrap_write(writer);
 
-    let bytes_written = if args.threads == Some(1) {
-        SyncEncryptor::encrypt(&mut reader, &mut progress_writer, &dek, &mut header)
-    } else {
-        ParallelStreamEncryptor::encrypt(
-            &mut reader,
-            &mut progress_writer,
-            &dek,
-            &mut header,
-            parallel_cfg,
-        )
+        let res = if args.threads == Some(1) {
+            SyncEncryptor::encrypt(&mut reader, &mut progress_writer, &dek, &mut header)
+        } else {
+            ParallelStreamEncryptor::encrypt(
+                &mut reader,
+                &mut progress_writer,
+                &dek,
+                &mut header,
+                parallel_cfg,
+            )
+        };
+        if res.is_ok() {
+            progress_writer.flush()?;
+        }
+        res
     }
     .context("Package encryption failed")?;
 
     pb.finish_and_clear();
+    temp_out
+        .persist(&output_path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Failed to finalize package output file: {:?}", output_path))?;
 
     if json_mode {
-        let json_result = serde_json::json!({
+        let mut json_result = serde_json::json!({
             "status": "success",
             "operation": "pack_module",
             "input": args.input.display().to_string(),
@@ -214,6 +237,9 @@ pub fn execute(args: PackModuleArgs, json_mode: bool, quiet_mode: bool) -> Resul
             "cipher_suite": format!("{:?}", cipher_suite),
             "compression": format!("{:?}", compression),
         });
+        if let Some(ref shares) = minted_quorum_shares {
+            json_result["quorum_shares"] = serde_json::json!(shares);
+        }
         println!("{json_result}");
     } else if !quiet_mode {
         println!(
@@ -238,20 +264,30 @@ fn resolve_passphrase(
     key_file_arg: Option<&Path>,
 ) -> Result<zeroize::Zeroizing<String>> {
     if let Some(pass) = passphrase_arg {
+        if pass.is_empty() {
+            bail!("Passphrase cannot be empty");
+        }
         return Ok(zeroize::Zeroizing::new(pass.to_string()));
     }
 
     if let Some(var_name) = env_var_arg {
         let val = std::env::var(var_name)
             .with_context(|| format!("Environment variable '{var_name}' not found"))?;
+        if val.is_empty() {
+            bail!("Environment variable '{var_name}' is empty");
+        }
         return Ok(zeroize::Zeroizing::new(val));
     }
 
     if let Some(key_path) = key_file_arg {
+        warn_if_insecure_secret_file(key_path);
         let bytes = zeroize::Zeroizing::new(
             std::fs::read(key_path)
                 .with_context(|| format!("Failed to read key file: {:?}", key_path))?,
         );
+        if bytes.is_empty() {
+            bail!("Key file '{:?}' cannot be empty", key_path);
+        }
         return Ok(zeroize::Zeroizing::new(hex::encode(&*bytes)));
     }
 

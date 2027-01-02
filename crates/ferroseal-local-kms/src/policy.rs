@@ -51,40 +51,91 @@ impl PolicyRule {
 
 /// OS User session and process context for local access control decisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::unsafe_derive_deserialize)] // Plain data fields only; `unsafe` is limited to `libc::geteuid()` in `current()`.
+#[allow(clippy::unsafe_derive_deserialize)] // Plain data fields only; `unsafe` is limited to OS user-identity queries in `current()`.
 pub struct UserContext {
-    /// Current OS username.
+    /// Kernel-authoritative OS username (never sourced from spoofable environment variables).
     pub username: String,
-    /// OS User Identifier (UID on Unix / SID on Windows).
+    /// OS User Identifier (effective UID on Unix / OS username on Windows).
     pub user_id: String,
     /// Current process ID.
     pub process_id: u32,
 }
 
+#[cfg(unix)]
+fn query_os_identity() -> (String, String) {
+    use std::ffi::CStr;
+    // SAFETY: `libc::geteuid` is a thread-safe POSIX syscall with no pointer arguments or failure modes.
+    let euid = unsafe { libc::geteuid() };
+    let user_id = euid.to_string();
+
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+
+    // SAFETY: `pwd` and `buf` are valid writable buffers owned by this frame; `getpwuid_r` writes
+    // a pointer into `result` referencing `pwd` on success (0) and leaves it null if not found.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            euid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &raw mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() {
+        // SAFETY: `result` is non-null and `getpwuid_r` initialized `pwd`, with `pw_name` pointing
+        // to a NUL-terminated string inside `buf`.
+        let name_ptr = unsafe { (*result).pw_name };
+        if !name_ptr.is_null() {
+            // SAFETY: `pw_name` is a valid NUL-terminated C string inside `buf`.
+            if let Ok(name) = unsafe { CStr::from_ptr(name_ptr) }.to_str() {
+                if !name.is_empty() {
+                    return (name.to_string(), user_id);
+                }
+            }
+        }
+    }
+
+    (format!("uid:{euid}"), user_id)
+}
+
+#[cfg(windows)]
+fn query_os_identity() -> (String, String) {
+    use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
+
+    let mut buf = [0u16; 257];
+    let mut len: u32 = u32::try_from(buf.len()).unwrap_or(257);
+    // SAFETY: `buf` has length `len` UTF-16 code units; `GetUserNameW` writes the NUL-terminated
+    // process token username from Win32 `advapi32` (independent of `$USERNAME`).
+    let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &raw mut len) };
+    if ok != 0 && len > 1 {
+        let count = (len as usize).saturating_sub(1).min(buf.len());
+        let name = String::from_utf16_lossy(&buf[..count]);
+        if !name.is_empty() {
+            return (name.clone(), name);
+        }
+    }
+
+    ("anonymous".to_string(), "anonymous".to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn query_os_identity() -> (String, String) {
+    ("anonymous".to_string(), "0".to_string())
+}
+
 impl UserContext {
-    /// Query the current operating system environment to build the user context.
+    /// Query the operating system kernel/token API to build an unspoofable user context.
+    ///
+    /// Never trusts `$USER` or `$USERNAME` environment variables.
     #[must_use]
     pub fn current() -> Self {
-        let username = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "anonymous".to_string());
-
-        let process_id = std::process::id();
-
-        // SAFETY: `libc::getuid` is a thread-safe POSIX syscall with no pointer arguments or failure modes.
-        #[cfg(unix)]
-        let user_id = unsafe { libc::getuid().to_string() };
-
-        #[cfg(windows)]
-        let user_id = username.clone();
-
-        #[cfg(not(any(unix, windows)))]
-        let user_id = "0".to_string();
-
+        let (username, user_id) = query_os_identity();
         Self {
             username,
             user_id,
-            process_id,
+            process_id: std::process::id(),
         }
     }
 }
@@ -197,5 +248,13 @@ mod tests {
             PolicyDecision::ExplicitDeny
         );
         assert!(!engine.evaluate(&alice_ctx, "keys/restricted").is_allowed());
+    }
+
+    #[test]
+    fn test_user_context_current_resolves_os_identity() {
+        let ctx = UserContext::current();
+        assert_ne!(ctx.username, "");
+        assert_ne!(ctx.user_id, "");
+        assert_eq!(ctx.process_id, std::process::id());
     }
 }

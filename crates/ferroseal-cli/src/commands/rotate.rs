@@ -1,6 +1,7 @@
 //! Key Rotation command implementation.
 
 use crate::cli::RotateArgs;
+use crate::commands::warn_if_insecure_secret_file;
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ferroseal_core::format::ContainerHeader;
@@ -28,6 +29,7 @@ pub fn execute(args: RotateArgs, json_mode: bool, quiet_mode: bool) -> Result<()
     // 2. Resolve Old Provider
     let old_provider = resolve_provider(
         args.old_passphrase.as_deref(),
+        args.old_passphrase_env.as_deref(),
         args.old_key_file.as_deref(),
         &unverified_header,
         "Enter CURRENT container passphrase: ",
@@ -36,6 +38,7 @@ pub fn execute(args: RotateArgs, json_mode: bool, quiet_mode: bool) -> Result<()
     // 3. Resolve New Provider (preserving original KDF strength)
     let new_provider = resolve_new_provider(
         args.new_passphrase.as_deref(),
+        args.new_passphrase_env.as_deref(),
         args.new_key_file.as_deref(),
         &unverified_header,
     )?;
@@ -89,22 +92,39 @@ pub fn execute(args: RotateArgs, json_mode: bool, quiet_mode: bool) -> Result<()
 
 fn resolve_provider(
     passphrase_opt: Option<&str>,
+    passphrase_env_opt: Option<&str>,
     keyfile_opt: Option<&Path>,
     header: &ContainerHeader,
     prompt: &str,
 ) -> Result<Box<dyn KmsProvider>> {
     let pass = Zeroizing::new(if let Some(kf_path) = keyfile_opt {
+        warn_if_insecure_secret_file(kf_path);
         let bytes = Zeroizing::new(
             std::fs::read(kf_path)
                 .with_context(|| format!("Failed to read key file: {:?}", kf_path))?,
         );
+        if bytes.is_empty() {
+            bail!("Key file cannot be empty");
+        }
         hex::encode(&*bytes)
     } else if let Some(p) = passphrase_opt {
+        if p.is_empty() {
+            bail!("Current passphrase cannot be empty");
+        }
         p.to_string()
+    } else if let Some(env_var) = passphrase_env_opt {
+        let val = std::env::var(env_var)
+            .with_context(|| format!("Environment variable '{env_var}' not found"))?;
+        if val.is_empty() {
+            bail!("Environment variable '{env_var}' is empty");
+        }
+        val
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         rpassword::prompt_password(prompt)?
     } else {
-        bail!("Old credential required. Specify --old-passphrase or --old-key-file.");
+        bail!(
+            "Old credential required. Specify --old-passphrase, --old-passphrase-env, or --old-key-file."
+        );
     });
 
     let kdf_salt = if !header.wrapped_dek.is_empty() {
@@ -131,10 +151,12 @@ fn resolve_provider(
 
 fn resolve_new_provider(
     passphrase_opt: Option<&str>,
+    passphrase_env_opt: Option<&str>,
     keyfile_opt: Option<&Path>,
     header: &ContainerHeader,
 ) -> Result<Box<dyn KmsProvider>> {
     let pass = Zeroizing::new(if let Some(kf_path) = keyfile_opt {
+        warn_if_insecure_secret_file(kf_path);
         let bytes = Zeroizing::new(
             std::fs::read(kf_path)
                 .with_context(|| format!("Failed to read key file: {:?}", kf_path))?,
@@ -148,6 +170,13 @@ fn resolve_new_provider(
             bail!("New passphrase cannot be empty");
         }
         p.to_string()
+    } else if let Some(env_var) = passphrase_env_opt {
+        let val = std::env::var(env_var)
+            .with_context(|| format!("Environment variable '{env_var}' not found"))?;
+        if val.is_empty() {
+            bail!("Environment variable '{env_var}' is empty");
+        }
+        val
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         let p1 = Zeroizing::new(rpassword::prompt_password(
             "Enter NEW container passphrase: ",
@@ -163,7 +192,9 @@ fn resolve_new_provider(
         }
         p1.to_string()
     } else {
-        bail!("New credential required. Specify --new-passphrase or --new-key-file.");
+        bail!(
+            "New credential required. Specify --new-passphrase, --new-passphrase-env, or --new-key-file."
+        );
     });
 
     // Preserve the original container's Argon2id cost (never silently downgrade stronger headers)

@@ -19,7 +19,51 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
+
+/// Thread-safe positional reader over a bounded slice `[pos, end)` of a shared [`SfxPayload`].
+///
+/// Uses lock-free `pread` (`FileExt::read_at`) on Unix and a mutex-guarded seek/read on Windows
+/// so concurrent `&SfxPayload` callers never race on the kernel's shared file offset.
+struct PositionalSliceReader<'a> {
+    #[cfg(unix)]
+    file: &'a File,
+    #[cfg(windows)]
+    file: &'a Mutex<File>,
+    pos: u64,
+    end: u64,
+}
+
+impl Read for PositionalSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.end || buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.end - self.pos;
+        let max_len = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let slice = &mut buf[..max_len];
+
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt;
+            self.file.read_at(slice, self.pos)?
+        };
+        #[cfg(windows)]
+        let n = {
+            let mut guard = self
+                .file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.seek(SeekFrom::Start(self.pos))?;
+            guard.read(slice)?
+        };
+
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
 
 /// Authenticated header metadata key storing the full original SFX target filename.
 pub const SFX_METADATA_FILENAME_KEY: &str = "sfx_filename";
@@ -30,7 +74,11 @@ pub const SFX_METADATA_FILENAME_KEY: &str = "sfx_filename";
 /// and byte offsets — preserving `O(1)` streaming memory usage even for multi-GB payloads.
 pub struct SfxPayload {
     /// Retained open handle to the executable containing the embedded `.epkg` container.
+    #[cfg(unix)]
     exe_file: File,
+    /// Retained open handle guarded by a mutex on Windows so concurrent reads never race kernel offsets.
+    #[cfg(windows)]
+    exe_file: Mutex<File>,
     /// Path to the executable containing the embedded `.epkg` container.
     pub exe_path: PathBuf,
     /// Total executable size in bytes.
@@ -105,7 +153,10 @@ impl SfxPayload {
         };
 
         Ok(Some(Self {
+            #[cfg(unix)]
             exe_file: file,
+            #[cfg(windows)]
+            exe_file: Mutex::new(file),
             exe_path: exe_path.to_path_buf(),
             file_len,
             payload_offset,
@@ -113,6 +164,15 @@ impl SfxPayload {
             masked_filename,
             header,
         }))
+    }
+
+    /// Create an independent, race-free positional reader over the embedded `.epkg` container bytes.
+    fn payload_reader(&self) -> PositionalSliceReader<'_> {
+        PositionalSliceReader {
+            file: &self.exe_file,
+            pos: self.payload_offset,
+            end: self.payload_offset.saturating_add(self.payload_len),
+        }
     }
 
     /// Resolve the original protected filename, preferring authenticated header metadata
@@ -137,15 +197,21 @@ impl SfxPayload {
     /// Returns an authentication failure message if credentials do not match any slot
     /// or the Header-MAC verification fails.
     pub fn unlock_dek(&self, credential: &str) -> Result<SecretKey, String> {
-        let trimmed = credential.trim();
-        let dek = if trimmed.starts_with("epkg-pq-sec:") {
-            let pq_sk = parse_hybrid_secret_key(trimmed)
+        let has_key_line = |prefix: &str| {
+            credential.lines().any(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.starts_with('#') && t.starts_with(prefix)
+            })
+        };
+
+        let dek = if has_key_line("epkg-pq-sec:") {
+            let pq_sk = parse_hybrid_secret_key(credential)
                 .map_err(|e| format!("Invalid Hybrid PQ private key: {e}"))?;
             unwrap_from_header_with_hybrid(&self.header, &pq_sk).map_err(|_| {
                 "Access Denied: Private key does not match any Hybrid PQC slot.".to_string()
             })?
-        } else if trimmed.starts_with("epkg-sec:") {
-            let sk = parse_secret_key(trimmed)
+        } else if has_key_line("epkg-sec:") {
+            let sk = parse_secret_key(credential)
                 .map_err(|e| format!("Invalid X25519 private key: {e}"))?;
             MultiRecipientEnvelope::unwrap_from_header(&self.header, None, Some(&sk), None)
                 .map_err(|_| {
@@ -161,15 +227,7 @@ impl SfxPayload {
         // Fail closed immediately on tampered header / custom_metadata before callers
         // read `target_filename()` or create sandbox files.
         let mac_key = derive_header_mac_key(&dek);
-        let mut verify_file = self
-            .exe_file
-            .try_clone()
-            .or_else(|_| File::open(&self.exe_path))
-            .map_err(|e| format!("Failed to access executable for Header-MAC check: {e}"))?;
-        verify_file
-            .seek(SeekFrom::Start(self.payload_offset))
-            .map_err(|e| format!("Failed to seek payload for Header-MAC check: {e}"))?;
-        let mut verify_reader = BufReader::new(verify_file.take(self.payload_len));
+        let mut verify_reader = BufReader::new(self.payload_reader());
         ContainerHeader::read_from(&mut verify_reader, Some(&mac_key)).map_err(|_| {
             "Access Denied: Container header authentication (Header-MAC) failed.".to_string()
         })?;
@@ -227,15 +285,7 @@ impl EphemeralSandbox {
     where
         F: FnMut(u64, u64),
     {
-        let mut in_file = payload
-            .exe_file
-            .try_clone()
-            .or_else(|_| File::open(&payload.exe_path))
-            .map_err(|e| format!("Failed to access executable payload: {e}"))?;
-        in_file
-            .seek(SeekFrom::Start(payload.payload_offset))
-            .map_err(|e| format!("Failed to seek to embedded payload: {e}"))?;
-        let bounded_reader = BufReader::new(in_file.take(payload.payload_len));
+        let bounded_reader = BufReader::new(payload.payload_reader());
 
         Self::decrypt_reader_into_sandbox(
             bounded_reader,
@@ -348,8 +398,12 @@ impl Drop for EphemeralSandbox {
     }
 }
 
-/// Parse optional `--passphrase` / `-p` flag from launcher arguments, zeroizing
-/// the secret argument strings in-place and returning remaining forwarded args.
+/// Parse optional `--ferroseal-passphrase` / `--passphrase` flags before an optional `--`
+/// boundary (or fall back to `FERROSEAL_SFX_PASSPHRASE` / `FERROSEAL_SFX_KEY` env vars),
+/// zeroizing secret CLI strings in-place and returning remaining forwarded args.
+///
+/// Short `-p` is intentionally NOT intercepted so wrapped CLI applications using `-p <port>`
+/// receive their arguments untouched.
 #[must_use]
 pub fn parse_passphrase_and_forward_args(
     args: &mut [String],
@@ -359,17 +413,36 @@ pub fn parse_passphrase_and_forward_args(
     let mut i = 0;
 
     while i < args.len() {
-        if (args[i] == "--passphrase" || args[i] == "-p") && i + 1 < args.len() {
+        if args[i] == "--" {
+            // Everything after `--` belongs strictly to the wrapped application
+            forwarded.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if (args[i] == "--ferroseal-passphrase" || args[i] == "--passphrase") && i + 1 < args.len()
+        {
             pass = Some(Zeroizing::new(std::mem::take(&mut args[i + 1])));
             args[i].zeroize();
             i += 2;
-        } else if let Some(val) = args[i].strip_prefix("--passphrase=") {
+        } else if let Some(val) = args[i]
+            .strip_prefix("--ferroseal-passphrase=")
+            .or_else(|| args[i].strip_prefix("--passphrase="))
+        {
             pass = Some(Zeroizing::new(val.to_string()));
             args[i].zeroize();
             i += 1;
         } else {
             forwarded.push(args[i].clone());
             i += 1;
+        }
+    }
+
+    if pass.is_none() {
+        if let Ok(env_pass) = std::env::var("FERROSEAL_SFX_PASSPHRASE")
+            .or_else(|_| std::env::var("FERROSEAL_SFX_KEY"))
+        {
+            if !env_pass.is_empty() {
+                pass = Some(Zeroizing::new(env_pass));
+            }
         }
     }
 
@@ -460,6 +533,59 @@ impl Drop for JobObjectGuard {
     }
 }
 
+/// RAII guard that temporarily ignores `SIGINT` / `CTRL_C_EVENT` in the parent wrapper while
+/// the child process runs, so pressing Ctrl+C terminates the child cleanly and allows
+/// [`EphemeralSandbox::drop`] to shred the temporary decrypted payload before exit.
+struct ParentCtrlCIgnoreGuard {
+    #[cfg(unix)]
+    prev_handler: libc::sighandler_t,
+    #[cfg(windows)]
+    installed: bool,
+}
+
+impl ParentCtrlCIgnoreGuard {
+    fn enter() -> Self {
+        #[cfg(unix)]
+        {
+            // SAFETY: Standard POSIX `signal(SIGINT, SIG_IGN)` saves previous disposition.
+            let prev_handler = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            Self { prev_handler }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            // SAFETY: Passing `None` with `1` (TRUE) instructs Windows to ignore Ctrl+C in this
+            // parent wrapper process while child console processes still receive it normally.
+            let ok = unsafe { SetConsoleCtrlHandler(None, 1) };
+            Self { installed: ok != 0 }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for ParentCtrlCIgnoreGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: Restores the previous `SIGINT` disposition returned by `libc::signal`.
+            unsafe {
+                libc::signal(libc::SIGINT, self.prev_handler);
+            }
+        }
+        #[cfg(windows)]
+        if self.installed {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            // SAFETY: Restores default Ctrl+C handling in this process.
+            unsafe {
+                let _ = SetConsoleCtrlHandler(None, 0);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn execute_target_process(
     target_path: &Path,
@@ -467,6 +593,7 @@ fn execute_target_process(
     args: &[String],
     job_guard: Option<&JobObjectGuard>,
 ) -> std::io::Result<i32> {
+    let _ctrl_c_guard = ParentCtrlCIgnoreGuard::enter();
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
@@ -573,6 +700,7 @@ fn execute_target_process(
     working_dir: &Path,
     args: &[String],
 ) -> std::io::Result<i32> {
+    let _ctrl_c_guard = ParentCtrlCIgnoreGuard::enter();
     let mut child = Command::new(target_path)
         .current_dir(working_dir)
         .args(args)
@@ -711,22 +839,52 @@ mod tests {
         let payload = SfxPayload::load_from_path(&sfx_path).unwrap().unwrap();
         assert_eq!(payload.target_filename(), long_name);
 
-        // Unlock via passphrase, X25519, and Hybrid ML-KEM-768
+        // Unlock via passphrase, X25519, Hybrid ML-KEM-768, AND multi-line commented identity file
         let dek_pass = payload.unlock_dek("correct-horse-battery").unwrap();
         let dek_x25519 = payload.unlock_dek(&format_secret_key(&x_sk)).unwrap();
         let dek_hybrid = payload
             .unlock_dek(&format_hybrid_secret_key(&h_sk))
             .unwrap();
+        let commented_identity = format!(
+            "# FerroSeal Identity File\n# Public Key: ...\n{}\n",
+            format_hybrid_secret_key(&h_sk).as_str()
+        );
+        let dek_commented = payload.unlock_dek(&commented_identity).unwrap();
         assert_eq!(dek_pass, dek_x25519);
         assert_eq!(dek_pass, dek_hybrid);
+        assert_eq!(dek_pass, dek_commented);
         assert!(payload.unlock_dek("wrong-pass").is_err());
+
+        // Concurrent multi-threaded `&SfxPayload` access must never race kernel file offsets
+        let payload_arc = std::sync::Arc::new(payload);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let p = std::sync::Arc::clone(&payload_arc);
+                let expected = plaintext.to_vec();
+                std::thread::spawn(move || {
+                    let dek = p.unlock_dek("correct-horse-battery").unwrap();
+                    let sb = EphemeralSandbox::decrypt_from_payload_into_sandbox(
+                        &p,
+                        &dek,
+                        &p.target_filename(),
+                        None,
+                        |_, _| {},
+                    )
+                    .unwrap();
+                    assert_eq!(std::fs::read(sb.target_path()).unwrap(), expected);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
 
         // Stream decrypt in O(1) memory and verify shredding on drop
         let mut progress_calls = 0usize;
         let sandbox = EphemeralSandbox::decrypt_from_payload_into_sandbox(
-            &payload,
+            &payload_arc,
             &dek_pass,
-            &payload.target_filename(),
+            &payload_arc.target_filename(),
             None,
             |_, _| progress_calls += 1,
         )
@@ -786,12 +944,15 @@ mod tests {
         let mut args = vec![
             "--passphrase".to_string(),
             "secret".to_string(),
-            "--flag".to_string(),
-            "val".to_string(),
+            "-p".to_string(),
+            "8080".to_string(),
+            "--".to_string(),
+            "--passphrase".to_string(),
+            "app-arg".to_string(),
         ];
         let (pass, fwd) = parse_passphrase_and_forward_args(&mut args);
         assert_eq!(pass.as_deref().map(String::as_str), Some("secret"));
         assert!(args[1].is_empty(), "secret arg must be zeroized/taken");
-        assert_eq!(fwd, vec!["--flag", "val"]);
+        assert_eq!(fwd, vec!["-p", "8080", "--passphrase", "app-arg"]);
     }
 }

@@ -22,7 +22,8 @@ fn main() {
     };
 
     // 2. Authenticate Passkey / Private Identity Key (zeroizes secret CLI args in-place)
-    let (passphrase_arg, forwarded_args) = parse_passphrase_and_forward_args(&mut args[1..]);
+    let arg_slice = args.get_mut(1..).unwrap_or(&mut []);
+    let (passphrase_arg, forwarded_args) = parse_passphrase_and_forward_args(arg_slice);
 
     let dek = match passphrase_arg {
         Some(pass) => {

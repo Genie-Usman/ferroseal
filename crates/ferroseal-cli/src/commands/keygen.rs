@@ -1,6 +1,7 @@
 //! Key generation command implementation (X25519 and Hybrid X25519 + ML-KEM-768).
 
 use crate::cli::KeygenArgs;
+use crate::commands::create_secret_file;
 use anyhow::{Context, Result};
 use colored::Colorize;
 use ferroseal_crypto_agility::{format_hybrid_public_key, format_hybrid_secret_key, HybridKem};
@@ -41,23 +42,7 @@ pub fn execute(args: KeygenArgs, json_mode: bool) -> Result<()> {
     }
 
     if let Some(ref out_path) = args.output {
-        let mut file = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(out_path)
-            }
-            #[cfg(not(unix))]
-            {
-                File::create(out_path)
-            }
-        }
-        .with_context(|| format!("Failed to create identity file: {:?}", out_path))?;
+        let mut file = create_secret_file(out_path)?;
 
         writeln!(file, "# FerroSeal (.epkg) Private Identity Key ({label})")?;
         writeln!(file, "# Public Key: {pk_str}")?;

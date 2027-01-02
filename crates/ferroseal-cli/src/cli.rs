@@ -86,6 +86,10 @@ pub struct QuorumSplitArgs {
     /// Optional hex-encoded 32-byte secret to split (generates a random secret if omitted)
     #[arg(long)]
     pub secret: Option<String>,
+
+    /// Environment variable containing a hex-encoded 32-byte secret to split
+    #[arg(long)]
+    pub secret_env: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -305,9 +309,17 @@ pub struct RotateArgs {
     #[arg(long)]
     pub old_passphrase: Option<String>,
 
+    /// Environment variable containing the current passphrase
+    #[arg(long)]
+    pub old_passphrase_env: Option<String>,
+
     /// New passphrase to encrypt the DEK under
     #[arg(long)]
     pub new_passphrase: Option<String>,
+
+    /// Environment variable containing the new passphrase
+    #[arg(long)]
+    pub new_passphrase_env: Option<String>,
 
     /// Current keyfile path
     #[arg(long)]
@@ -371,8 +383,18 @@ pub struct PackArgs {
     /// Target executable or script file to protect
     pub input: PathBuf,
 
+    /// Output standalone SFX executable path (positional; alternatively use -o / --output)
+    #[arg(value_name = "OUTPUT")]
+    pub output_pos: Option<PathBuf>,
+
     /// Output standalone SFX executable path (defaults to `<name>_protected.exe`)
-    pub output: Option<PathBuf>,
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "PATH",
+        conflicts_with = "output_pos"
+    )]
+    pub output_flag: Option<PathBuf>,
 
     /// Passphrase for Argon2id key derivation (prompts securely if omitted)
     #[arg(short, long)]
@@ -431,13 +453,31 @@ pub struct PackArgs {
     pub gui: bool,
 }
 
+impl PackArgs {
+    /// Return the resolved output path from either `--output` / `-o` or the positional argument.
+    #[must_use]
+    pub fn resolved_output(&self) -> Option<&PathBuf> {
+        self.output_flag.as_ref().or(self.output_pos.as_ref())
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct PackModuleArgs {
     /// Target directory of the Python package or Node module to pack
     pub input: PathBuf,
 
-    /// Output .epkg container file path (defaults to <package_name>.epkg)
-    pub output: Option<PathBuf>,
+    /// Output .epkg container file path (positional; alternatively use -o / --output)
+    #[arg(value_name = "OUTPUT")]
+    pub output_pos: Option<PathBuf>,
+
+    /// Output .epkg container file path (defaults to `<package_name>.epkg`)
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "PATH",
+        conflicts_with = "output_pos"
+    )]
+    pub output_flag: Option<PathBuf>,
 
     /// Override the root package/module name (defaults to input directory name)
     #[arg(long)]
@@ -502,4 +542,12 @@ pub struct PackModuleArgs {
     /// Number of worker threads for parallel chunk encryption (defaults to logical CPU cores)
     #[arg(short = 't', long)]
     pub threads: Option<usize>,
+}
+
+impl PackModuleArgs {
+    /// Return the resolved output path from either `--output` / `-o` or the positional argument.
+    #[must_use]
+    pub fn resolved_output(&self) -> Option<&PathBuf> {
+        self.output_flag.as_ref().or(self.output_pos.as_ref())
+    }
 }

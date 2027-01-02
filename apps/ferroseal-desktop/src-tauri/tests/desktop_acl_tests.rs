@@ -185,7 +185,6 @@ const APP_COMMANDS: &[&str] = &[
     "get_file_info",
     "open_in_folder",
     "is_portable_mode",
-    "open_url",
 ];
 
 fn resolve_acl() -> Resolved {

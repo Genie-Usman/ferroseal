@@ -2,7 +2,8 @@
 
 use crate::cli::{CipherArg, EncryptArgs};
 use crate::commands::{
-    collect_recipients, create_sibling_temp_file, ensure_distinct_output, wrap_recipient_slot,
+    collect_recipients, create_secret_file, create_sibling_temp_file, ensure_distinct_output,
+    warn_if_insecure_secret_file, wrap_recipient_slot,
 };
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
@@ -45,6 +46,11 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
 
     let resolved_output = args.resolved_output().cloned();
 
+    let compression = match args.compress {
+        crate::cli::CompressArg::None => ferroseal_core::compress::CompressionAlgorithm::None,
+        crate::cli::CompressArg::Zstd => ferroseal_core::compress::CompressionAlgorithm::Zstd,
+    };
+
     // 2. Handle Recursive Directory Encryption
     if let Some(ref input_path) = args.input {
         if input_path.is_dir() {
@@ -54,6 +60,11 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                     input_path
                 );
             }
+            if args.create_quorum.is_some() {
+                bail!(
+                    "--create-quorum is not supported with --recursive directory encryption (use single-file encryption or pack-module)"
+                );
+            }
             let output_dir = resolved_output.unwrap_or_else(|| input_path.clone());
             return crate::batch::encrypt_directory(
                 input_path,
@@ -61,10 +72,14 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                 passphrase.as_deref().map(String::as_str),
                 &parsed_recipients,
                 cipher_suite,
+                compression,
+                args.compress_level,
                 args.chunk_size,
                 args.kdf_memory_kib,
                 args.kdf_iterations,
                 args.kdf_parallelism,
+                &args.tags,
+                args.threads,
                 json_mode,
                 quiet_mode,
             );
@@ -98,42 +113,41 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
     }
 
     let mut quorum_slot_opt = None;
+    let mut minted_quorum_shares: Option<Vec<String>> = None;
 
     // Handle Inline Shamir Quorum Slot Creation (--create-quorum M:N)
     if let Some(ref quorum_spec) = args.create_quorum {
+        if args.quorum_out_dir.is_none() && quiet_mode && !json_mode {
+            bail!(
+                "Refusing to mint Shamir quorum shares under --quiet without --quorum-out-dir (generated shares would be permanently lost)"
+            );
+        }
         let (m, n) = parse_quorum_spec(quorum_spec)?;
         let (slot, shares) = ferroseal_local_kms::quorum::wrap_for_quorum(&dek, m, n)?;
+        let armored: Vec<String> = shares.iter().map(|s| s.to_armored_string()).collect();
 
         if let Some(ref out_dir) = args.quorum_out_dir {
             std::fs::create_dir_all(out_dir).with_context(|| {
                 format!("Failed to create quorum output directory: {:?}", out_dir)
             })?;
 
-            for (idx, share) in shares.iter().enumerate() {
+            for (idx, share_str) in armored.iter().enumerate() {
                 let file_path = out_dir.join(format!("share_{}_of_{}.epkgshare", idx + 1, n));
-                let mut f = {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .mode(0o600)
-                            .open(&file_path)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        File::create(&file_path)
-                    }
-                }
-                .with_context(|| format!("Failed to write share file: {:?}", file_path))?;
+                let mut f = create_secret_file(&file_path)?;
                 writeln!(f, "# .epkg Break-Glass Emergency Recovery Share")?;
                 writeln!(f, "# Quorum: {}-of-{} required to recover secret", m, n)?;
                 writeln!(f, "# Slot ID: {}", hex::encode(slot.slot_id.as_slice()))?;
-                writeln!(f, "{}", share.to_armored_string())?;
+                writeln!(f, "{share_str}")?;
             }
-        } else if !quiet_mode && !json_mode {
+        } else if json_mode {
+            minted_quorum_shares = Some(armored);
+        } else if args.input.is_none() && resolved_output.is_none() {
+            // Writing binary container to stdout — emit generated shares to stderr so stdout stays pure
+            eprintln!("Generated Break-Glass Quorum Shares ({m}-of-{n}):");
+            for (idx, share_str) in armored.iter().enumerate() {
+                eprintln!("  [{}] {share_str}", idx + 1);
+            }
+        } else {
             println!(
                 "{}",
                 "═══════════════════════════════════════════════════════════".dimmed()
@@ -144,8 +158,8 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
                 m,
                 n
             );
-            for (idx, share) in shares.iter().enumerate() {
-                println!("    [{}] {}", idx + 1, share.to_armored_string().green());
+            for (idx, share_str) in armored.iter().enumerate() {
+                println!("    [{}] {}", idx + 1, share_str.green());
             }
             println!(
                 "{}",
@@ -181,10 +195,6 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
         }
     }
 
-    let compression = match args.compress {
-        crate::cli::CompressArg::None => ferroseal_core::compress::CompressionAlgorithm::None,
-        crate::cli::CompressArg::Zstd => ferroseal_core::compress::CompressionAlgorithm::Zstd,
-    };
     header.set_compression(compression, args.compress_level);
 
     let parallel_cfg = args.threads.map(|t| ParallelConfig {
@@ -312,7 +322,7 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
     };
 
     if json_mode {
-        let json_result = serde_json::json!({
+        let mut json_result = serde_json::json!({
             "status": "success",
             "operation": "encrypt",
             "input": in_label,
@@ -322,7 +332,15 @@ pub fn execute(args: EncryptArgs, json_mode: bool, quiet_mode: bool) -> Result<(
             "compression": format!("{:?}", compression),
             "file_id": hex::encode(header.file_id),
         });
-        println!("{json_result}");
+        if let Some(ref shares) = minted_quorum_shares {
+            json_result["quorum_shares"] = serde_json::json!(shares);
+        }
+        // Never corrupt piped binary ciphertext on stdout with JSON metadata
+        if out_label == "<stdout>" {
+            eprintln!("{json_result}");
+        } else {
+            println!("{json_result}");
+        }
     } else if !quiet_mode && out_label != "<stdout>" {
         let compress_tag = match compression {
             ferroseal_core::compress::CompressionAlgorithm::None => String::new(),
@@ -364,20 +382,30 @@ fn resolve_passphrase(
     key_file_arg: Option<&Path>,
 ) -> Result<zeroize::Zeroizing<String>> {
     if let Some(pass) = passphrase_arg {
+        if pass.is_empty() {
+            bail!("Passphrase cannot be empty");
+        }
         return Ok(zeroize::Zeroizing::new(pass.to_string()));
     }
 
     if let Some(var_name) = env_var_arg {
         let val = std::env::var(var_name)
             .with_context(|| format!("Environment variable '{var_name}' not found"))?;
+        if val.is_empty() {
+            bail!("Environment variable '{var_name}' is empty");
+        }
         return Ok(zeroize::Zeroizing::new(val));
     }
 
     if let Some(key_path) = key_file_arg {
+        warn_if_insecure_secret_file(key_path);
         let bytes = zeroize::Zeroizing::new(
             std::fs::read(key_path)
                 .with_context(|| format!("Failed to read key file: {:?}", key_path))?,
         );
+        if bytes.is_empty() {
+            bail!("Key file '{:?}' cannot be empty", key_path);
+        }
         return Ok(zeroize::Zeroizing::new(hex::encode(&*bytes)));
     }
 

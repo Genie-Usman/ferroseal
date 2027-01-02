@@ -106,17 +106,46 @@ impl ChunkDecompressor {
 
         #[cfg(feature = "zstd-compress")]
         {
-            zstd::bulk::decompress(data, uncompressed_len).map_err(|_| CoreError::AuthFailure)
+            let out = zstd::bulk::decompress(data, uncompressed_len)
+                .map_err(|_| CoreError::AuthFailure)?;
+            if out.len() != uncompressed_len {
+                return Err(CoreError::AuthFailure);
+            }
+            Ok(out)
         }
 
-        #[cfg(not(feature = "zstd-compress"))]
+        #[cfg(all(not(feature = "zstd-compress"), feature = "zstd-pure-decompress"))]
+        {
+            Self::decompress_zstd_pure(data, uncompressed_len)
+        }
+
+        #[cfg(all(not(feature = "zstd-compress"), not(feature = "zstd-pure-decompress")))]
         {
             let _ = data;
             Err(CoreError::CryptoError(
-                "Zstd decompression is not enabled in this build (missing 'zstd-compress' feature)"
+                "Zstd decompression is not enabled in this build (missing 'zstd-compress' or 'zstd-pure-decompress' feature)"
                     .into(),
             ))
         }
+    }
+
+    #[cfg(feature = "zstd-pure-decompress")]
+    #[cfg_attr(feature = "zstd-compress", allow(dead_code))]
+    fn decompress_zstd_pure(data: &[u8], uncompressed_len: usize) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let decoder = ruzstd::StreamingDecoder::new(data).map_err(|_| CoreError::AuthFailure)?;
+        let limit = u64::try_from(uncompressed_len)
+            .map_err(|_| CoreError::AuthFailure)?
+            .saturating_add(1);
+        let mut out = Vec::with_capacity(uncompressed_len);
+        decoder
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|_| CoreError::AuthFailure)?;
+        if out.len() != uncompressed_len {
+            return Err(CoreError::AuthFailure);
+        }
+        Ok(out)
     }
 }
 
@@ -124,6 +153,7 @@ impl ChunkDecompressor {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "zstd-compress")]
     #[test]
     fn test_compress_decompress_roundtrip() {
         let original = b"The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.".repeat(10);
@@ -134,6 +164,30 @@ mod tests {
         let decompressed =
             ChunkDecompressor::decompress(&compressed, true, original.len(), 64 * 1024).unwrap();
         assert_eq!(decompressed, original);
+    }
+
+    #[cfg(any(feature = "zstd-compress", feature = "zstd-pure-decompress"))]
+    #[test]
+    fn test_zstd_decompress_known_rfc8878_frame_and_length_guard() {
+        // Minimal RFC 8878 Zstd RLE frame: 32 bytes of 'A' (0x41)
+        // Magic: 28 B5 2F FD | FHD: 0x20 (Single_Segment) | FCS: 32 | BlockHdr: RLE+Last len=32 | Byte: 'A'
+        let zstd_frame: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x20, 0x03, 0x01, 0x00, 0x41];
+        let decompressed = ChunkDecompressor::decompress(zstd_frame, true, 32, 64 * 1024).unwrap();
+        assert_eq!(decompressed, vec![b'A'; 32]);
+
+        // Mismatched claimed uncompressed_len (both under- and over-claimed) must fail closed
+        assert!(ChunkDecompressor::decompress(zstd_frame, true, 31, 64 * 1024).is_err());
+        assert!(ChunkDecompressor::decompress(zstd_frame, true, 33, 64 * 1024).is_err());
+        // Bomb guard (uncompressed_len > max_len) must reject before decoding
+        assert!(ChunkDecompressor::decompress(zstd_frame, true, 32, 16).is_err());
+
+        #[cfg(feature = "zstd-pure-decompress")]
+        {
+            let pure = ChunkDecompressor::decompress_zstd_pure(zstd_frame, 32).unwrap();
+            assert_eq!(pure, vec![b'A'; 32]);
+            assert!(ChunkDecompressor::decompress_zstd_pure(zstd_frame, 31).is_err());
+            assert!(ChunkDecompressor::decompress_zstd_pure(zstd_frame, 33).is_err());
+        }
     }
 
     #[test]

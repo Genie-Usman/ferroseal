@@ -87,6 +87,12 @@ pub fn reconstruct_secret(
     let threshold_m = first_share.threshold_m;
     let total_shares_n = first_share.total_shares_n;
 
+    if threshold_m < 2 || total_shares_n < threshold_m {
+        return Err(CoreError::CryptoError(format!(
+            "Invalid Shamir threshold parameters: M = {threshold_m}, N = {total_shares_n} (require 2 <= M <= N)"
+        )));
+    }
+
     if let Some(exp) = expected_threshold {
         if threshold_m != exp {
             return Err(CoreError::CryptoError(format!(
@@ -103,10 +109,9 @@ pub fn reconstruct_secret(
         )));
     }
 
-    // Validate that all shares belong to the same quorum pool and have distinct indices
-    let mut seen_indices = HashSet::new();
-    let mut unique_shares = Vec::with_capacity(threshold_m as usize);
-
+    // Validate EVERY provided share (including trailing shares beyond M): same pool,
+    // valid index in 1..=N, and strictly distinct x-coordinates (never silently drop duplicates).
+    let mut seen_indices = HashSet::with_capacity(shares.len());
     for s in shares {
         if s.slot_id != slot_id {
             return Err(CoreError::CryptoError(
@@ -118,32 +123,51 @@ pub fn reconstruct_secret(
                 "Inconsistent threshold parameters across provided shares".into(),
             ));
         }
+        if s.index == 0 || s.index > total_shares_n {
+            return Err(CoreError::CryptoError(format!(
+                "Share index {} out of valid range 1..={total_shares_n}",
+                s.index
+            )));
+        }
+        if !seen_indices.insert(s.index) {
+            return Err(CoreError::CryptoError(format!(
+                "Duplicate share index {} detected in quorum input",
+                s.index
+            )));
+        }
+    }
 
-        if seen_indices.insert(s.index) {
-            unique_shares.push(s);
-            if unique_shares.len() == threshold_m as usize {
-                break;
+    let m = threshold_m as usize;
+    let reconstruct_from = |subset: &[&RecoveryShare]| -> Result<Zeroizing<[u8; 32]>> {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        let mut points = Zeroizing::new(Vec::with_capacity(subset.len()));
+        for (byte_idx, out_byte) in secret.iter_mut().enumerate() {
+            points.clear();
+            for s in subset {
+                points.push((s.index, s.payload[byte_idx]));
             }
+            *out_byte = interpolate_at_zero(&points)?;
+        }
+        Ok(secret)
+    };
+
+    let primary_subset: Vec<&RecoveryShare> = shares[..m].iter().collect();
+    let secret = reconstruct_from(&primary_subset)?;
+
+    // Verify consistency of any extra shares beyond M so corrupted trailing shares cannot hide.
+    for extra in &shares[m..] {
+        let mut check_subset: Vec<&RecoveryShare> = shares[..m - 1].iter().collect();
+        check_subset.push(extra);
+        let alt_secret = reconstruct_from(&check_subset)?;
+        if !bool::from(secret.as_slice().ct_eq(alt_secret.as_slice())) {
+            return Err(CoreError::CryptoError(
+                "Inconsistent or corrupted extra share detected during quorum reconstruction"
+                    .into(),
+            ));
         }
     }
 
-    if unique_shares.len() < threshold_m as usize {
-        return Err(CoreError::CryptoError(
-            "Duplicate share indices detected; insufficient unique shares to satisfy threshold M"
-                .into(),
-        ));
-    }
-
-    let mut secret = [0u8; 32];
-    for (byte_idx, out_byte) in secret.iter_mut().enumerate() {
-        let mut points = Vec::with_capacity(threshold_m as usize);
-        for s in &unique_shares {
-            points.push((s.index, s.payload[byte_idx]));
-        }
-        *out_byte = interpolate_at_zero(&points)?;
-    }
-
-    Ok(secret)
+    Ok(*secret)
 }
 
 /// Wrap a container DEK into a `QuorumRecoverySlot` using Shamir's Secret Sharing ($M$-of-$N$).
@@ -340,5 +364,51 @@ mod tests {
         // Insufficient shares (2 shares) fail
         let insufficient = vec![shares[0].clone(), shares[1].clone()];
         assert!(unwrap_from_quorum_slot(&slot, &insufficient).is_err());
+    }
+
+    #[test]
+    fn test_reconstruct_rejects_degenerate_duplicate_and_corrupted_extra_shares() {
+        let secret = [0x77u8; 32];
+        let slot_id = [0x12u8; 16];
+        let shares = split_secret(&secret, slot_id, 3, 5).unwrap();
+
+        // Degenerate M=0 / M=1 / M>N
+        let mut bad_m1 = shares[0].clone();
+        bad_m1.threshold_m = 1;
+        assert!(reconstruct_secret(&[bad_m1], None).is_err());
+
+        let mut over_threshold = shares[0].clone();
+        over_threshold.threshold_m = 4;
+        over_threshold.total_shares_n = 3;
+        assert!(reconstruct_secret(&[over_threshold], None).is_err());
+
+        // Duplicate index even when >= M unique shares also exist must be rejected
+        let dup_set = vec![
+            shares[0].clone(),
+            shares[1].clone(),
+            shares[2].clone(),
+            shares[0].clone(),
+        ];
+        assert!(reconstruct_secret(&dup_set, Some(3)).is_err());
+
+        // Corrupted 4th trailing share beyond M=3 must be rejected
+        let mut bad_extra = shares[3].clone();
+        bad_extra.payload[0] ^= 0xFF;
+        let bad_set = vec![
+            shares[0].clone(),
+            shares[1].clone(),
+            shares[2].clone(),
+            bad_extra,
+        ];
+        assert!(reconstruct_secret(&bad_set, Some(3)).is_err());
+
+        // Valid 4-share overspecified set succeeds
+        let good_set = vec![
+            shares[0].clone(),
+            shares[1].clone(),
+            shares[2].clone(),
+            shares[3].clone(),
+        ];
+        assert_eq!(reconstruct_secret(&good_set, Some(3)).unwrap(), secret);
     }
 }

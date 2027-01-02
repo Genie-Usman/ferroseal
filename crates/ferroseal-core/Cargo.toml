@@ -16,6 +16,7 @@ default = ["async-stream", "parallel", "zstd-compress"]
 async-stream = ["dep:tokio"]
 parallel = ["dep:crossbeam-channel"]
 zstd-compress = ["dep:zstd"]
+zstd-pure-decompress = ["dep:ruzstd"]
 
 [dependencies]
 prost = { workspace = true }
@@ -35,6 +36,7 @@ serde_json = { workspace = true }
 hex = { workspace = true }
 crossbeam-channel = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
+ruzstd = { version = "0.7", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

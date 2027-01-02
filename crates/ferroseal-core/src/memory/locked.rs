@@ -105,9 +105,7 @@ mod registry {
 
     /// Acquire reference-counted OS locks across `page_count` pages starting at `start_page`.
     pub(super) fn lock_span(start_page: usize, page_count: usize, page_size: usize) -> bool {
-        let mut table = lock_table()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut table = lock_table().lock().unwrap_or_else(PoisonError::into_inner);
 
         for i in 0..page_count {
             let page_addr = start_page + i * page_size;
@@ -135,9 +133,7 @@ mod registry {
 
     /// Release reference-counted OS locks across `page_count` pages starting at `start_page`.
     pub(super) fn unlock_span(start_page: usize, page_count: usize, page_size: usize) {
-        let mut table = lock_table()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut table = lock_table().lock().unwrap_or_else(PoisonError::into_inner);
 
         for i in 0..page_count {
             let page_addr = start_page + i * page_size;
@@ -155,9 +151,7 @@ mod registry {
     pub(super) fn refcount_for_ptr(ptr: *const u8) -> usize {
         let page_size = os_page_size();
         let page = (ptr as usize) & !(page_size - 1);
-        let table = lock_table()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let table = lock_table().lock().unwrap_or_else(PoisonError::into_inner);
         table.get(&page).copied().unwrap_or(0)
     }
 }

@@ -1,6 +1,7 @@
 //! CLI handler for Shamir's Secret Sharing ($M$-of-$N$) break-glass recovery commands.
 
 use crate::cli::{QuorumCommands, QuorumReconstructArgs, QuorumSplitArgs};
+use crate::commands::create_secret_file;
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use ferroseal_core::memory::SecretKey;
@@ -35,9 +36,20 @@ fn run_split(args: QuorumSplitArgs, json_mode: bool, quiet_mode: bool) -> Result
         );
     }
 
-    let secret = if let Some(ref hex_str) = args.secret {
-        let bytes =
-            hex::decode(hex_str.trim()).context("Invalid hex encoding for master secret")?;
+    let secret_hex_opt = if let Some(ref hex_str) = args.secret {
+        Some(zeroize::Zeroizing::new(hex_str.clone()))
+    } else if let Some(ref var_name) = args.secret_env {
+        let val = std::env::var(var_name)
+            .with_context(|| format!("Environment variable '{var_name}' not found"))?;
+        Some(zeroize::Zeroizing::new(val))
+    } else {
+        None
+    };
+
+    let secret = if let Some(ref hex_str) = secret_hex_opt {
+        let bytes = zeroize::Zeroizing::new(
+            hex::decode(hex_str.trim()).context("Invalid hex encoding for master secret")?,
+        );
         if bytes.len() != 32 {
             bail!(
                 "Master secret must be exactly 32 bytes (64 hex characters), got {} bytes",
@@ -71,23 +83,7 @@ fn run_split(args: QuorumSplitArgs, json_mode: bool, quiet_mode: bool) -> Result
             let file_name = format!("share_{}_of_{}.epkgshare", idx + 1, args.shares);
             let file_path = dir.join(file_name);
 
-            let mut f = {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .mode(0o600)
-                        .open(&file_path)
-                }
-                #[cfg(not(unix))]
-                {
-                    std::fs::File::create(&file_path)
-                }
-            }
-            .with_context(|| format!("Failed to create share file: {:?}", file_path))?;
+            let mut f = create_secret_file(&file_path)?;
 
             writeln!(f, "# .epkg Break-Glass Emergency Recovery Share")?;
             writeln!(
