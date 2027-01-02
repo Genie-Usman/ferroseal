@@ -4,7 +4,7 @@ All notable changes to FerroSeal are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.2] - 2027-01-02 — Comprehensive Multi-POV Security, Soundness, Native SFX GUI & Supply-Chain Hardening
 
 ### Security & Hardening (Multi-POV Audit Remediation)
 - **Cryptography & Wire Integrity:** Enforced strict canonical Protobuf Header-MAC verification (preventing unknown-field or duplicate-key smuggling); added FIPS 203 §7.2 ML-KEM-768 encapsulation key modulus validation (`< 3329`); authenticated `SeekableChunkReader` FINAL framing and chunk bounds; disabled HTTP redirects and enforced HTTPS by default in `VaultKmsProvider` with `Zeroize` structs; replaced spoofable `$USER`/`$USERNAME` policy lookups with kernel/Win32 OS identity APIs; capped passphrase slots (`<= 8`) and Argon2id work before Header-MAC; enabled `zeroize` on `ml-kem` and `aes-gcm`; upgraded `ruzstd` to `0.9.1` (resolving `RUSTSEC-2026-0344`).

@@ -28,7 +28,7 @@ default-members = [
 exclude = ["crates/ferroseal-core/fuzz"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.88"
 authors = ["FerroSeal Contributors"]
@@ -40,9 +40,9 @@ undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 # Workspace Crates
-ferroseal-core = { path = "crates/ferroseal-core", version = "0.2.1", default-features = false }
-ferroseal-local-kms = { path = "crates/ferroseal-local-kms", version = "0.2.1", default-features = false }
-ferroseal-crypto-agility = { path = "crates/ferroseal-crypto-agility", version = "0.2.1", default-features = false }
+ferroseal-core = { path = "crates/ferroseal-core", version = "0.2.2", default-features = false }
+ferroseal-local-kms = { path = "crates/ferroseal-local-kms", version = "0.2.2", default-features = false }
+ferroseal-crypto-agility = { path = "crates/ferroseal-crypto-agility", version = "0.2.2", default-features = false }
 
 # Tauri Desktop Framework
 tauri-build = { version = "2.1", features = [] }
