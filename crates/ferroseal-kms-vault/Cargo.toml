@@ -6,6 +6,7 @@ authors.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "FerroSeal HashiCorp Vault OSS Transit Secrets Engine KMS provider"
 
 [dependencies]

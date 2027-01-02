@@ -26,33 +26,41 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (Core Crates)
-        run: cargo clippy --workspace --exclude ferroseal-desktop --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --exclude ferroseal-desktop --all-targets -- -D warnings
 
       - name: Check Rustdoc (Zero Warnings)
         if: matrix.os == 'ubuntu-latest'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps --exclude ferroseal-desktop
+        run: cargo doc --locked --workspace --no-deps --exclude ferroseal-desktop
+
+      - name: Check Feature Matrix (no-default-features & pure-Rust Zstd)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo check --locked -p ferroseal-core --no-default-features
+          cargo clippy --locked -p ferroseal-core --no-default-features --features zstd-pure-decompress --lib -- -D warnings
+          cargo test --locked -p ferroseal-core --no-default-features --features zstd-pure-decompress --lib
 
       - name: Run Unit & Integration Tests
-        run: cargo test --workspace --exclude ferroseal-desktop
+        run: cargo test --locked --workspace --exclude ferroseal-desktop
 
       - name: Run Doc Tests
-        run: cargo test --doc --workspace --exclude ferroseal-desktop
+        run: cargo test --locked --doc --workspace --exclude ferroseal-desktop
 
   desktop-check:
     name: Desktop App Check (${{ matrix.os }})
@@ -60,9 +68,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Linux Tauri dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -71,50 +79,133 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf libgtk-3-dev libayatana-appindicator3-dev
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build ferroseal-sfx and ferroseal-sfx-gui stubs for Desktop SFX tests
-        run: cargo build -p ferroseal-sfx -p ferroseal-sfx-gui
+        run: cargo build --locked -p ferroseal-sfx -p ferroseal-sfx-gui
 
       - name: Run Clippy (Desktop)
-        run: cargo clippy -p ferroseal-desktop --all-targets -- -D warnings
+        run: cargo clippy --locked -p ferroseal-desktop --all-targets -- -D warnings
 
       - name: Test ferroseal-desktop (ACL, Commands, UI Assets)
-        run: cargo test -p ferroseal-desktop
+        run: cargo test --locked -p ferroseal-desktop
 
   wasm-check:
     name: WebAssembly (wasm32-unknown-unknown)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust stable with wasm32 target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check ferroseal-wasm compiles for wasm32
-        run: cargo check -p ferroseal-wasm --target wasm32-unknown-unknown
+        run: cargo check --locked -p ferroseal-wasm --target wasm32-unknown-unknown
+
+  msrv-check:
+    name: MSRV Check (Rust 1.88.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.88.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify Core & CLI compile on MSRV 1.88.0
+        run: cargo check --locked -p ferroseal-core -p ferroseal-local-kms -p ferroseal-crypto-agility -p ferroseal-cli
+
+  ffi-and-fuzz-check:
+    name: FFI Bindings (Python & Go) + Fuzz Manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: "1.23"
+
+      - name: Verify fuzz crate manifest parses cleanly
+        run: cargo metadata --manifest-path crates/ferroseal-core/fuzz/Cargo.toml --no-deps --format-version 1 > /dev/null
+
+      - name: Build ferroseal-ffi cdylib
+        run: cargo build --locked -p ferroseal-ffi
+
+      - name: Smoke test Python FFI SDK & Golden Package Archive importer
+        env:
+          PYTHONPATH: crates/ferroseal-ffi/bindings/python
+          FERROSEAL_FFI_LIB: target/debug/libferroseal_ffi.so
+        run: |
+          python3 - <<'PY'
+          import epkg
+
+          with epkg.KeyProvider.from_passphrase("ci-py-pass-1234", 1024, 1, 1) as prov:
+              ct = epkg.encrypt_buffer(b"python-ffi-ci", prov, cipher=1)
+              assert epkg.decrypt_buffer(ct, prov) == b"python-ffi-ci"
+              ct_empty = epkg.encrypt_buffer(b"", prov, cipher=2)
+              assert epkg.decrypt_buffer(ct_empty, prov) == b""
+
+          arch = epkg.mount(
+              "tests/vectors/v3_package_archive.epkg",
+              passphrase="ferroseal-golden-package-v3",
+          )
+          import demo_pkg
+          assert demo_pkg.VERSION == "v3-golden"
+          asset = demo_pkg.__loader__.get_data("<epkg:demo_pkg/demo_pkg>/data.txt")
+          assert asset == b"FerroSeal golden package asset\n"
+          assert epkg.unmount("demo_pkg") is True
+          arch.close()
+          print("Python FFI SDK smoke test passed!")
+          PY
+
+      - name: Test Go cgo FFI bindings
+        working-directory: crates/ferroseal-ffi/bindings/go
+        env:
+          CGO_LDFLAGS: "-L${{ github.workspace }}/target/debug -Wl,-rpath,${{ github.workspace }}/target/debug"
+          LD_LIBRARY_PATH: "${{ github.workspace }}/target/debug"
+        run: |
+          go vet ./...
+          go test -v ./...
 
   security-audit:
     name: Security Audit & License Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2
         with:
           tool: cargo-audit, cargo-deny
 
       - name: Run cargo-audit
         run: cargo audit
 
-      - name: Run cargo-deny (licenses & sources)
-        run: cargo deny check licenses sources
+      - name: Run cargo-deny (advisories, bans, licenses & sources)
+        run: cargo deny check

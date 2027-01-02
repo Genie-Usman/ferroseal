@@ -55,7 +55,7 @@ libc = "0.2"
 tempfile = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }
-tokio = { workspace = true, features = ["full", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "macros", "test-util"] }
 
 [[bench]]
 name = "streaming_benchmark"

@@ -73,7 +73,7 @@ x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 keyring = "3.6"
 
 # Async & Concurrency
-tokio = { version = "1.43", features = ["full"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "io-util", "fs", "sync", "macros", "time"] }
 rayon = "1.10"
 crossbeam-channel = "0.5"
 

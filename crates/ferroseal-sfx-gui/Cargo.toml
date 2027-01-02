@@ -34,7 +34,7 @@ windows-sys = { version = "0.59", features = [
 rpassword = "7.3"
 
 [target.'cfg(windows)'.build-dependencies]
-winres = "0.1"
+winresource = "0.1"
 
 [lints]
 workspace = true

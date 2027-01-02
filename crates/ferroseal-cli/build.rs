@@ -4,7 +4,7 @@ fn main() {
         let pkg_ver = env!("CARGO_PKG_VERSION");
         let win_ver = format!("{pkg_ver}.0");
 
-        let mut res = winres::WindowsResource::new();
+        let mut res = winresource::WindowsResource::new();
         res.set(
             "FileDescription",
             "FerroSeal Post-Quantum Encryption Command Line Interface",

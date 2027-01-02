@@ -4,7 +4,10 @@ all-features = false
 [advisories]
 version = 2
 yanked = "warn"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2025-0119", reason = "number_prefix unmaintained warning (transitive via indicatif 0.17; no vulnerability)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained warning (used for RFC 3339 audit log timestamps; no vulnerability)" },
+]
 
 [licenses]
 version = 2

@@ -12,6 +12,11 @@ InstallModes:
   - silent
 UpgradeBehavior: install
 ReleaseDate: 2027-01-01
+AppsAndFeaturesEntries:
+  - DisplayName: FerroSeal
+    Publisher: FerroSeal Contributors
+    DisplayVersion: 0.2.1
+    InstallerType: nullsoft
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Genie-Usman/ferroseal/releases/download/v0.2.1/FerroSeal_0.2.1_x64-setup.exe
